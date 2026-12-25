@@ -44,6 +44,8 @@ docker compose exec app cat /data/initial-access-code.txt
 
 这只更新番茄接口的路径、表单字段、响应提取方式和固定请求头。后端程序与前端页面不会热更新，改代码后要重新构建镜像。详细字段见[规则说明](docs/RULES.md)。
 
+默认从 jsDelivr 读取，避开部分国内服务器无法直连 GitHub Raw 的问题；CDN 缓存可能让新版本晚一些出现。能直连 GitHub 时，可在 `.env` 中改成 `https://raw.githubusercontent.com/pymcn6/AutoTomatoWriter/main/rules/fanqie.json`。
+
 ## 常用操作
 
 ```bash
@@ -62,7 +64,7 @@ Compose 会读取项目根目录的 `.env`。常用变量：
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ATW_PORT` | `18080` | 宿主机端口 |
-| `ATW_RULE_FEED_URL` | 本仓库 `main` 分支的 `rules/fanqie.json` | 规则更新源 |
+| `ATW_RULE_FEED_URL` | 本仓库 `main` 分支的 `rules/fanqie.json`（jsDelivr 镜像） | 规则更新源 |
 | `ATW_RULE_REFRESH_HOURS` | `24` | 自动检查间隔，设为 `0` 可关闭定时拉取 |
 | `ATW_WORKER_ENABLED` | `true` | 是否运行写作与发布队列 |
 | `ATW_COOKIE_SECURE` | `false` | 仅 HTTPS 时设为 `true` |

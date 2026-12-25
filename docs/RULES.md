@@ -2,6 +2,8 @@
 
 番茄接口地址、表单字段和请求头放在仓库根目录的 `rules/fanqie.json`。服务启动时把内置版本载入数据库，之后从 `ATW_RULE_FEED_URL` 拉取新版本，默认间隔 24 小时，也可以在“规则与更新”手动检查。
 
+默认更新源是 jsDelivr 上的仓库镜像，方便不能直连 GitHub Raw 的服务器。镜像有缓存，刚推送的规则可能要等一段时间才会出现；能直连 GitHub 时可把 `ATW_RULE_FEED_URL` 改成 `https://raw.githubusercontent.com/pymcn6/AutoTomatoWriter/main/rules/fanqie.json`。
+
 ## 上线前先改版本
 
 1. 编辑 `rules/fanqie.json`。

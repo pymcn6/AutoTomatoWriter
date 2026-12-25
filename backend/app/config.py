@@ -74,7 +74,7 @@ class Settings:
             bundled_rules_path=bundled_rules,
             rule_feed_url=os.getenv(
                 "ATW_RULE_FEED_URL",
-                "https://raw.githubusercontent.com/pymcn6/AutoTomatoWriter/main/rules/fanqie.json",
+                "https://cdn.jsdelivr.net/gh/pymcn6/AutoTomatoWriter@main/rules/fanqie.json",
             ),
             rule_refresh_hours=float(os.getenv("ATW_RULE_REFRESH_HOURS", "24")),
             worker_enabled=_as_bool(os.getenv("ATW_WORKER_ENABLED"), True),
@@ -92,4 +92,3 @@ def get_settings() -> Settings:
 
 def reset_settings_cache() -> None:
     get_settings.cache_clear()
-
