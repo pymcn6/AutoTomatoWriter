@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..errors import ServiceError
+
+
+class StoryCharacter(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    name: str = Field(min_length=1, max_length=60)
+    role: str = Field(min_length=1, max_length=80)
+    identity: str = Field(min_length=1, max_length=800)
+    appearance: str = Field(min_length=1, max_length=800)
+    personality: str = Field(min_length=1, max_length=800)
+    motivation: str = Field(min_length=1, max_length=800)
+    arc: str = Field(min_length=1, max_length=800)
+    relationships: str = Field(min_length=1, max_length=1000)
+    notes: str = Field(default="", max_length=800)
+
+
+class PlotChapter(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    chapterNumber: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=80)
+    core_event: str = Field(min_length=2, max_length=1200)
+    emotional_arc: str = Field(min_length=2, max_length=600)
+    chapter_goal: str = Field(min_length=2, max_length=800)
+    reader_expectation: str = Field(min_length=2, max_length=800)
+    suspense_hook: str = Field(min_length=2, max_length=800)
+    ending_state: str = Field(min_length=2, max_length=800)
+
+
+class StoryPlan(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    main_suspense: str = Field(min_length=2, max_length=1500)
+    world_rules: str = Field(min_length=2, max_length=2500)
+    style_guide: str = Field(min_length=2, max_length=2500)
+    characters: list[StoryCharacter] = Field(min_length=1, max_length=12)
+    foreshadowing_overview: str = Field(min_length=2, max_length=2500)
+    chapters: list[PlotChapter] = Field(min_length=1)
+
+
+class ChapterNotes(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    next_preview: str = Field(default="", max_length=1000)
+    foreshadowing: str = Field(default="", max_length=1000)
+    new_terms: str = Field(default="", max_length=1000)
+
+
+class DraftPayload(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    opening: str = Field(min_length=10, max_length=1200)
+    body: str = Field(min_length=30, max_length=60000)
+    ending_hook: str = Field(min_length=2, max_length=1200)
+    notes: ChapterNotes = Field(default_factory=ChapterNotes)
+
+
+class DraftRevision(BaseModel):
+    """Repair or expand returns the same shape, so one validator handles both."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    opening: str = Field(min_length=10, max_length=1200)
+    body: str = Field(min_length=30, max_length=80000)
+    ending_hook: str = Field(min_length=2, max_length=1200)
+    notes: ChapterNotes = Field(default_factory=ChapterNotes)
+    change_note: str = Field(default="", max_length=500)
+
+
+class ChapterSummary(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    chapter_summary: str = Field(min_length=5, max_length=1600)
+    key_events: list[str] = Field(min_length=1, max_length=8)
+    character_states: str = Field(min_length=2, max_length=1400)
+    new_settings: str = Field(default="", max_length=1400)
+    open_threads: str = Field(default="", max_length=1400)
+
+
+class CalendarWindow(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    time_window: str = Field(min_length=2, max_length=120)
+    conflict: str = Field(min_length=2, max_length=400)
+    hook: str = Field(min_length=2, max_length=400)
+
+
+class CalendarOutline(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    windows: list[CalendarWindow] = Field(min_length=2, max_length=8)
+
+
+_PREFIX = re.compile(
+    r"^\s*(?:第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*章|chapter\s*\d+)[\s:：、.．\-—·]*",
+    re.IGNORECASE,
+)
+_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def clean_title(title: str, chapter_number: int | None = None) -> str:
+    value = _PREFIX.sub("", title.strip(), count=1).strip()
+    value = re.sub(r"\s+", " ", value)
+    if chapter_number is not None:
+        value = value[:24].strip(" -—_:：")
+    return value
+
+
+def load_json_object(text: str) -> dict[str, Any]:
+    """Parses a JSON object from plain text or a single fenced block."""
+
+    raw = text.strip().lstrip("\ufeff")
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s*```$", "", raw)
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            raise ServiceError("LLM_INVALID_JSON", "模型没有返回 JSON 对象。")
+        try:
+            value = json.loads(raw[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise ServiceError("LLM_INVALID_JSON", "模型返回的 JSON 无法解析。") from exc
+    if not isinstance(value, dict):
+        raise ServiceError("LLM_INVALID_JSON", "模型返回的 JSON 顶层必须是对象。")
+    return value
+
+
+def parse_model(model: type[BaseModel], text: str, *, context: str) -> BaseModel:
+    payload = load_json_object(text)
+    try:
+        return model.model_validate(payload)
+    except ValidationError as exc:
+        fields = []
+        for error in exc.errors()[:4]:
+            location = ".".join(str(part) for part in error.get("loc", ()))
+            fields.append(f"{location}: {error.get('msg', 'invalid')}")
+        raise ServiceError(
+            "LLM_SCHEMA_INVALID", f"{context}不符合约定格式：{'；'.join(fields)}"
+        ) from exc
+
+
+def validate_story_plan(plan: StoryPlan, total_chapters: int) -> StoryPlan:
+    if len(plan.chapters) != total_chapters:
+        raise ServiceError(
+            "PLAN_CHAPTER_COUNT",
+            f"规划返回 {len(plan.chapters)} 章，要求 {total_chapters} 章；未保存该规划。",
+        )
+    seen: set[int] = set()
+    cleaned: list[PlotChapter] = []
+    for item in sorted(plan.chapters, key=lambda x: x.chapterNumber):
+        if item.chapterNumber in seen or item.chapterNumber > total_chapters:
+            raise ServiceError("PLAN_CHAPTER_NUMBER", "规划中的章节号重复或越界。")
+        seen.add(item.chapterNumber)
+        title = clean_title(item.title, item.chapterNumber)
+        if len(title) < 2:
+            raise ServiceError(
+                "PLAN_CHAPTER_TITLE", f"第 {item.chapterNumber} 章标题清理后不足 2 个字符。"
+            )
+        cleaned.append(item.model_copy(update={"title": title}))
+    if seen != set(range(1, total_chapters + 1)):
+        raise ServiceError("PLAN_CHAPTER_NUMBER", "规划必须连续覆盖第 1 章到最后一章。")
+    plan = plan.model_copy(update={"chapters": cleaned})
+    for character in plan.characters:
+        character.name = character.name[:40]
+    return plan
+
+
+def _safe_component(value: str) -> str:
+    return _UNSAFE_FILENAME.sub("_", value).strip(" .，。")[:40] or "未命名"
+
+
+def chapter_filename(number: int, title: str) -> str:
+    return f"第{number:03d}章-{_safe_component(clean_title(title, number))}.md"
+
+
+def chapter_relative_path(number: int, title: str) -> str:
+    return f"04-正文/{chapter_filename(number, title)}"
+
+
+def render_outline(
+    book: Any, plan: StoryPlan, chapter_file_paths: dict[int, str]
+) -> str:
+    lines = [
+        f"# 《{book.title}》大纲",
+        "",
+        "## 作品信息",
+        f"- 题材：{book.genre or '未指定'}",
+        f"- 频道：{'男频' if book.audience == 'male' else '女频'}",
+        f"- 章节数：{book.total_chapters}",
+        f"- 每章目标字数：{book.target_words_per_chapter}",
+        f"- 每章最低字数：{book.min_words_per_chapter}",
+        f"- 故事简介：{book.synopsis}",
+        f"- 核心钩子：{book.core_hook}",
+        f"- 主角设定：{book.protagonist}",
+        f"- 主要配角：{book.supporting}",
+        f"- 核心冲突：{book.main_conflict}",
+        f"- 创意增量：{book.innovation}",
+        f"- 补充要求：{book.extra_notes or '无'}",
+        "",
+        "## 主线悬念",
+        plan.main_suspense,
+        "",
+        "## 世界观与规则",
+        plan.world_rules,
+        "",
+        "## 读者期待与情绪曲线",
+        plan.style_guide,
+        "",
+        "## 伏笔总览",
+        plan.foreshadowing_overview,
+        "",
+        "## 分章规划",
+    ]
+    for chapter in plan.chapters:
+        rel = chapter_file_paths[chapter.chapterNumber]
+        lines.extend(
+            [
+                "",
+                f"### 第{chapter.chapterNumber}章：{chapter.title}",
+                f"- 文件：{rel}",
+                f"- 核心事件：{chapter.core_event}",
+                f"- 情绪弧线：{chapter.emotional_arc}",
+                f"- 本章目标：{chapter.chapter_goal}",
+                f"- 读者期待：{chapter.reader_expectation}",
+                f"- 悬念钩子：{chapter.suspense_hook}",
+                f"- 结尾状态：{chapter.ending_state}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_characters(book: Any, characters: list[StoryCharacter]) -> str:
+    lines = [f"# 《{book.title}》人物档案", ""]
+    for c in characters:
+        lines.extend(
+            [
+                f"## {c.name}",
+                f"- 角色定位：{c.role}",
+                f"- 身份：{c.identity}",
+                f"- 外貌：{c.appearance}",
+                f"- 性格：{c.personality}",
+                f"- 核心动机：{c.motivation}",
+                f"- 人物弧光：{c.arc}",
+                f"- 人物关系：{c.relationships}",
+                f"- 备注：{c.notes or '无'}",
+                "",
+            ]
+        )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_style_guide(book: Any, plan: StoryPlan) -> str:
+    return (
+        f"# 《{book.title}》文风基准\n\n"
+        f"- 用户指定基调：{book.tone or '未指定，按题材自然表达'}\n"
+        f"- 用户补充要求：{book.extra_notes or '无'}\n\n"
+        "## AI 写作基准\n"
+        f"{plan.style_guide}\n\n"
+        "## 写作约束\n"
+        "- 中文叙述，避免翻译腔和堆砌辞藻。\n"
+        "- 动作、对话、细节服务冲突，不复述大纲，不提前写后续章节。\n"
+        "- 不输出写作说明、免责声明或 Markdown 代码块。\n"
+    )
+
+
+def render_foreshadowing(plan: StoryPlan) -> str:
+    return (
+        "# 伏笔追踪\n\n## 总览\n"
+        f"{plan.foreshadowing_overview}\n\n"
+        "## 分章记录\n"
+        "每章完成后，从章节备注与摘要中追加。未回收的伏笔由后续章节承接。\n"
+    )
+
+
+def render_chapter(draft: DraftPayload, chapter_number: int, title: str) -> str:
+    opening = "\n".join(
+        f"> {line.strip()}" if line.strip() else ">" for line in draft.opening.splitlines()
+    )
+    notes = draft.notes
+    return (
+        f"# 第{chapter_number}章：{title}\n\n"
+        "## 本章概要\n"
+        f"- **本章悬念**：{draft.ending_hook}\n\n"
+        "---\n\n"
+        "## 章首引子\n\n"
+        f"{opening}\n\n"
+        "---\n\n"
+        "## 正文\n\n"
+        f"{draft.body.strip()}\n\n"
+        f"{draft.ending_hook.strip()}\n\n"
+        "---\n\n"
+        "## 章节备注\n"
+        f"- 本章悬念：{draft.ending_hook.strip()}\n"
+        f"- 下章预告：{notes.next_preview or '（未记录）'}\n"
+        f"- 伏笔标记：{notes.foreshadowing or '无'}\n"
+        f"- 新名词登记：{notes.new_terms or '无'}\n"
+    )
+
+
+def render_summary_table(rows: list[dict[str, Any]]) -> str:
+    lines = [
+        "# 章节摘要",
+        "",
+        "| 章节 | 标题 | 本章摘要 | 关键事件 | 人物状态 | 未解线索 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        cells = [
+            f"第{row['chapter_number']}章",
+            _cell(row.get("title", "")),
+            _cell(row.get("chapter_summary", "")),
+            _cell("；".join(row.get("key_events", []))),
+            _cell(row.get("character_states", "")),
+            _cell(row.get("open_threads", "")),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _cell(value: Any) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def render_project_plan(
+    book: Any,
+    plan: StoryPlan,
+    chapter_status: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    chapters = []
+    for item in plan.chapters:
+        status = (chapter_status or {}).get(item.chapterNumber, {})
+        chapters.append(
+            {
+                "chapterNumber": item.chapterNumber,
+                "title": item.title,
+                "filePath": chapter_relative_path(item.chapterNumber, item.title),
+                "status": status.get("status", "pending"),
+                "retryCount": status.get("retry_count", 0),
+                "wordCount": status.get("word_count"),
+                "wordCountPass": status.get("word_count_pass"),
+            }
+        )
+    return {
+        "title": book.title,
+        "minWordsPerChapter": book.min_words_per_chapter,
+        "maxWordsPerChapter": book.target_words_per_chapter,
+        "chapters": chapters,
+    }
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
+    ) as handle:
+        handle.write(text)
+        temp = Path(handle.name)
+    temp.replace(path)
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    write_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def book_title_for_platform(title: str) -> str:
+    return re.sub(r"\s+", "", title).strip("《》\"'“”")[:15]
+
+
+def chapter_title_for_platform(title: str) -> str:
+    value = clean_title(title).strip()
+    return value[:30]
+
+
+def sign_pattern_label(value: int) -> str:
+    return "完结签约" if value == 1 else "连载签约"
+
+
+def draft_from_raw(payload: dict[str, Any]) -> DraftPayload:
+    return DraftPayload.model_validate(payload)
+
+
+def summary_to_row(summary: ChapterSummary) -> dict[str, Any]:
+    return {
+        "chapter_summary": summary.chapter_summary,
+        "key_events": summary.key_events,
+        "character_states": summary.character_states,
+        "new_settings": summary.new_settings,
+        "open_threads": summary.open_threads,
+    }

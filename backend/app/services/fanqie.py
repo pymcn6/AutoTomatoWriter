@@ -1,0 +1,630 @@
+from __future__ import annotations
+
+import html
+import json
+import logging
+import re
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+import httpx
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy.orm import Session
+
+from ..app_settings import get_setting, set_setting
+from ..config import Settings
+from ..errors import ServiceError
+from ..models import AppSetting, utcnow
+from ..rules import RuleSet, RuleService
+from ..security import SecretBox
+
+logger = logging.getLogger("autotomato.fanqie")
+
+_COOKIE_KEY = "fanqie_cookie_encrypted"
+_CSRF_KEY = "fanqie_csrf_encrypted"
+_UPDATED_KEY = "fanqie_credentials_updated_at"
+
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_STRUCTURE_LINE = re.compile(r"^(?:#{1,6}\s+|_{3,}$|-\s{3,}$|\*{3,}$)")
+_MARKDOWN_LIST = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+
+
+class FanqieCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cookie: str
+    csrf_token: str
+
+
+def normalize_cookie(raw: str) -> str:
+    value = raw.strip()
+    if value.lower().startswith("cookie:"):
+        value = value[7:].strip()
+    value = re.sub(r";\s*[\r\n]+\s*", "; ", value)
+    value = re.sub(r"[\r\n]+", "; ", value)
+    value = re.sub(r";(?:\s*;)+", ";", value).strip().strip(";").strip()
+    if len(value) > 12_000 or "\x00" in value or re.search(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", value):
+        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "Cookie 格式不正确：请粘贴浏览器请求头里的单行 Cookie。")
+    if len(value) < 5 or "=" not in value:
+        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "Cookie 格式不正确：没有找到名值对。")
+    return value
+
+
+def normalize_csrf_token(raw: str) -> str:
+    value = raw.strip()
+    if value.lower().startswith("x-secsdk-csrf-token:"):
+        value = value.split(":", 1)[1].strip()
+    if len(value) > 2048 or len(value) < 3 or re.search(r"\s", value):
+        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "CSRF Token 格式不正确：请只粘贴请求头的值。")
+    if re.search(r"[^\x21-\x7e]", value):
+        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "CSRF Token 只能包含可见 ASCII 字符。")
+    return value
+
+
+class FanqieAccountService:
+    """Stores the author's own Fanqie credentials and manages the daily check state."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    @property
+    def _box(self) -> SecretBox:
+        return SecretBox(self.settings.master_key_path)
+
+    def load(self, db: Session) -> FanqieCredentials | None:
+        cookie = self._box.decrypt(get_setting(db, _COOKIE_KEY))
+        csrf = self._box.decrypt(get_setting(db, _CSRF_KEY))
+        if not cookie or not csrf:
+            return None
+        return FanqieCredentials(cookie=cookie, csrf_token=csrf)
+
+    def save(self, db: Session, *, cookie: str, csrf_token: str) -> dict[str, Any]:
+        clean_cookie = normalize_cookie(cookie)
+        clean_csrf = normalize_csrf_token(csrf_token)
+        now = utcnow().isoformat()
+        set_setting(db, _COOKIE_KEY, self._box.encrypt(clean_cookie) or "")
+        set_setting(db, _CSRF_KEY, self._box.encrypt(clean_csrf) or "")
+        set_setting(db, _UPDATED_KEY, now)
+        set_setting(db, "fanqie_last_checked_at", "")
+        set_setting(db, "fanqie_last_check_status", "untested")
+        set_setting(db, "fanqie_last_check_message", "凭据已保存，尚未检测。")
+        db.commit()
+        return self.status(db)
+
+    def clear(self, db: Session) -> None:
+        for key in (_COOKIE_KEY, _CSRF_KEY, _UPDATED_KEY):
+            row = db.get(AppSetting, key)
+            if row is not None:
+                db.delete(row)
+        set_setting(db, "fanqie_last_checked_at", "")
+        set_setting(db, "fanqie_last_check_status", "never")
+        set_setting(db, "fanqie_last_check_message", "尚未配置番茄 Cookie。")
+        db.commit()
+
+    def status(self, db: Session) -> dict[str, Any]:
+        configured = bool(get_setting(db, _COOKIE_KEY) and get_setting(db, _CSRF_KEY))
+        return {
+            "configured": configured,
+            "updated_at": get_setting(db, _UPDATED_KEY) or None,
+            "last_checked_at": get_setting(db, "fanqie_last_checked_at") or None,
+            "last_check_status": get_setting(db, "fanqie_last_check_status", "never"),
+            "last_check_message": get_setting(db, "fanqie_last_check_message")
+            or ("已保存凭据，尚未检测。" if configured else "尚未配置番茄 Cookie。"),
+        }
+
+    def record_probe(self, db: Session, *, status: str, message: str) -> None:
+        set_setting(db, "fanqie_last_checked_at", utcnow().isoformat())
+        set_setting(db, "fanqie_last_check_status", status)
+        set_setting(db, "fanqie_last_check_message", message[:500])
+        db.commit()
+
+
+def plain_text_to_html(text: str) -> str:
+    """Turns model prose into the paragraph HTML expected by Fanqie's editor."""
+
+    paragraphs: list[str] = []
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line or _STRUCTURE_LINE.fullmatch(line):
+            continue
+        if line.startswith(">"):
+            line = line.lstrip(">").strip()
+        # A heading is normally structural. The story text lives below these headings.
+        if line.startswith("#"):
+            continue
+        line = _MARKDOWN_LIST.sub("", line).strip()
+        if line:
+            paragraphs.append(f"<p>{html.escape(line, quote=False)}</p>")
+    return "".join(paragraphs)
+
+
+def draft_plain_text(opening: str, body: str, ending_hook: str) -> str:
+    parts = [opening.strip(), body.strip(), ending_hook.strip()]
+    return "\n\n".join(part for part in parts if part)
+
+
+def chapter_markdown_to_plain_text(markdown: str) -> str:
+    """Extracts the public prose, excluding summary and author-only notes."""
+
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw_line in markdown.replace("\r\n", "\n").split("\n"):
+        line = raw_line.rstrip()
+        heading = re.match(r"^##\s+(.+?)\s*$", line)
+        if heading:
+            current = heading.group(1)
+            sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line)
+    chosen = []
+    for name in ("章首引子", "正文"):
+        chosen.extend(sections.get(name, []))
+    if not chosen:
+        return markdown
+    return "\n".join(chosen)
+
+
+def _replace_placeholders(value: str, variables: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in variables:
+            raise ServiceError("FANQIE_RULE_PARAM_MISSING", f"番茄规则缺少参数：{key}。")
+        return str(variables[key])
+
+    rendered = _PLACEHOLDER.sub(replace, value)
+    if "{" in rendered or "}" in rendered:
+        raise ServiceError("FANQIE_RULE_INVALID", "番茄规则的参数模板有误。")
+    return rendered
+
+
+class FanqieService:
+    def __init__(
+        self,
+        settings: Settings,
+        rules: RuleSet,
+        credentials: FanqieCredentials,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if transport is not None and http_client is not None:
+            raise ValueError("transport 与 http_client 只能二选一")
+        self.settings = settings
+        self.rules = rules
+        self.credentials = credentials
+        self._transport = transport
+        self._http_client = http_client
+
+    @asynccontextmanager
+    async def _client(self) -> AsyncIterator[httpx.AsyncClient]:
+        if self._http_client is not None:
+            yield self._http_client
+            return
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(25.0, connect=10.0),
+            follow_redirects=False,
+            transport=self._transport,
+        ) as client:
+            yield client
+
+    def _headers(self) -> dict[str, str]:
+        headers = dict(self.rules.headers)
+        headers["Cookie"] = self.credentials.cookie
+        headers[self.rules.csrf_header] = self.credentials.csrf_token
+        headers.setdefault("Origin", "https://fanqienovel.com")
+        headers.setdefault("Referer", "https://fanqienovel.com/main/writer/")
+        return headers
+
+    @staticmethod
+    def _payload_value(value: Any) -> str:
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(item) for item in value)
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if value is None:
+            return ""
+        return str(value)
+
+    async def _request(
+        self,
+        name: str,
+        *,
+        variables: dict[str, str] | None = None,
+        fields: dict[str, Any] | None = None,
+        is_publish: bool = False,
+    ) -> Any:
+        route = self.rules.require_route(name)
+        variables = variables or {}
+        path = _replace_placeholders(route.path, variables)
+        query = {
+            key: _replace_placeholders(value, variables) for key, value in route.query.items()
+        }
+        query.update(self.rules.common_params)
+        url = self.rules.base_url + path
+        headers = self._headers()
+        data: dict[str, str] | None = None
+        if route.method == "POST":
+            form_rule = self.rules.require_form(name)
+            values = fields or {}
+            data = dict(self.rules.common_params)
+            data.update(form_rule.fixed)
+            for logical, wire in form_rule.fields.items():
+                if logical not in values:
+                    raise ServiceError("FANQIE_FIELD_MISSING", f"番茄接口缺少提交字段：{logical}。")
+                data[wire] = self._payload_value(values[logical])
+            headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8"
+        try:
+            async with self._client() as client:
+                response = await client.request(
+                    route.method,
+                    url,
+                    params=query,
+                    data=data,
+                    headers=headers,
+                )
+        except httpx.TimeoutException as exc:
+            if is_publish:
+                raise ServiceError(
+                    "FANQIE_OUTCOME_UNKNOWN",
+                    "番茄发布请求超时，尚未确认是否成功。请先到番茄作家后台核对，再决定是否重试。",
+                    needs_attention=True,
+                    outcome_unknown=True,
+                ) from exc
+            raise ServiceError(
+                "FANQIE_TIMEOUT",
+                "连接番茄接口超时，请稍后重试。",
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            if is_publish:
+                raise ServiceError(
+                    "FANQIE_OUTCOME_UNKNOWN",
+                    "番茄发布请求中断，尚未确认是否成功。请先到番茄作家后台核对，再决定是否重试。",
+                    needs_attention=True,
+                    outcome_unknown=True,
+                ) from exc
+            raise ServiceError(
+                "FANQIE_NETWORK_ERROR",
+                "无法连接番茄接口，请检查网络后重试。",
+                retryable=True,
+            ) from exc
+
+        status = response.status_code
+        logger.info("番茄接口 %s 返回 HTTP %s", name, status)
+        if status in (401, 403):
+            raise ServiceError(
+                "FANQIE_AUTH",
+                "番茄登录状态可能已失效，或 CSRF Token 不正确。请重新获取 Cookie 和 CSRF Token。",
+                needs_attention=True,
+            )
+        if status == 429:
+            raise ServiceError(
+                "FANQIE_RATE_LIMITED",
+                "番茄接口提示操作过于频繁，请稍后再试。",
+                retryable=not is_publish,
+            )
+        if status == 408 or status >= 500:
+            if is_publish:
+                raise ServiceError(
+                    "FANQIE_OUTCOME_UNKNOWN",
+                    f"番茄发布接口返回 HTTP {status}，尚未确认章节是否已发布。请先到作家后台核对。",
+                    needs_attention=True,
+                    outcome_unknown=True,
+                )
+            raise ServiceError(
+                "FANQIE_HTTP_ERROR",
+                f"番茄接口暂时不可用（HTTP {status}）。",
+                retryable=True,
+            )
+        if status < 200 or status >= 300:
+            raise ServiceError(
+                "FANQIE_HTTP_ERROR",
+                f"番茄接口拒绝了请求（HTTP {status}）。请检查 Cookie 与 CSRF Token。",
+                needs_attention=status in (302, 303, 307, 308),
+            )
+        if len(response.content) > 2_000_000:
+            raise ServiceError(
+                "FANQIE_MALFORMED_RESPONSE",
+                "番茄接口返回了异常偏大的响应，已停止处理。",
+                needs_attention=True,
+                outcome_unknown=is_publish,
+            )
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ServiceError(
+                "FANQIE_OUTCOME_UNKNOWN" if is_publish else "FANQIE_NON_JSON",
+                "番茄接口没有返回正常数据。请检查登录状态；若正在发布，请先到作家后台核对章节。"
+                if is_publish
+                else "番茄接口没有返回正常数据，请稍后重试或检查登录状态。",
+                needs_attention=True,
+                outcome_unknown=is_publish,
+            ) from exc
+        if not isinstance(payload, dict) or "code" not in payload:
+            raise ServiceError(
+                "FANQIE_OUTCOME_UNKNOWN" if is_publish else "FANQIE_MALFORMED_RESPONSE",
+                "番茄接口返回格式与规则不一致。请检查规则是否有新版本。",
+                needs_attention=True,
+                outcome_unknown=is_publish,
+            )
+        if str(payload.get("code")).strip() != "0":
+            platform_code = str(payload.get("code"))[:30]
+            raw_message = str(payload.get("message") or payload.get("msg") or "未说明原因")
+            raw_message = re.sub(r"\s+", " ", raw_message).strip()[:200]
+            auth_like = bool(
+                re.search(r"登录|登陆|未授权|权限|csrf|token|重新验证", raw_message, re.IGNORECASE)
+            )
+            if auth_like:
+                raise ServiceError(
+                    "FANQIE_AUTH",
+                    f"番茄登录状态可能已失效（{platform_code}）：{raw_message}",
+                    needs_attention=True,
+                )
+            raise ServiceError(
+                "FANQIE_API_ERROR",
+                f"番茄接口返回错误（{platform_code}）：{raw_message}",
+            )
+        data = payload.get("data")
+        return {} if data is None else data
+
+    @staticmethod
+    def _resolve_path(data: Any, path: str) -> Any:
+        current: Any = {"data": data}
+        for part in path.split("."):
+            if not isinstance(current, dict) or part not in current:
+                return None
+            current = current[part]
+        return current
+
+    def _extract_optional(self, data: Any, name: str) -> Any:
+        for path in self.rules.require_extract(name):
+            value = self._resolve_path(data, path)
+            if value is not None and not isinstance(value, (dict, list)):
+                return value
+        return None
+
+    def _flatten_items(self, value: Any, child_keys: list[str]) -> list[Any]:
+        if isinstance(value, list):
+            items: list[Any] = []
+            for entry in value:
+                if isinstance(entry, dict):
+                    nested_key = next(
+                        (
+                            key
+                            for key in child_keys
+                            if isinstance(entry.get(key), (list, dict))
+                        ),
+                        None,
+                    )
+                    if nested_key is not None:
+                        items.extend(self._flatten_items(entry[nested_key], child_keys))
+                        continue
+                items.append(entry)
+            return items
+        if isinstance(value, dict):
+            for key in [*child_keys, "list", "items", "rows"]:
+                child = value.get(key)
+                if isinstance(child, (list, dict)):
+                    result = self._flatten_items(child, child_keys)
+                    if result:
+                        return result
+            for child in value.values():
+                if isinstance(child, (list, dict)):
+                    result = self._flatten_items(child, child_keys)
+                    if result:
+                        return result
+        return []
+
+    def _extract_list(self, data: Any, kind: str) -> list[Any]:
+        child_keys = list(self.rules.child_list_keys)
+        for path in self.rules.require_extract(kind):
+            value = self._resolve_path(data, path)
+            if value is None:
+                continue
+            items = self._flatten_items(value, child_keys)
+            if items:
+                return items
+        return []
+
+    def _named_items(self, data: Any, kind: str) -> list[dict[str, str]]:
+        fields = self.rules.require_item(kind)
+        extract_name = {
+            "category": "categories",
+            "label": "labels",
+            "book": "book_list",
+            "volume": "volumes",
+        }[kind]
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for source in self._extract_list(data, extract_name):
+            if not isinstance(source, dict):
+                continue
+            item_id = next((source.get(key) for key in fields.id if source.get(key) not in (None, "")), None)
+            name = next((source.get(key) for key in fields.name if source.get(key) not in (None, "")), None)
+            if item_id is None or name is None:
+                continue
+            item_id_text = str(item_id).strip()
+            if not item_id_text or item_id_text in seen:
+                continue
+            seen.add(item_id_text)
+            items.append({"id": item_id_text, "name": str(name).strip()[:120]})
+        return items
+
+    @staticmethod
+    def _scalar_id(value: Any) -> str | None:
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value).strip()
+        return None
+
+    async def list_categories(self, gender: str) -> list[dict[str, str]]:
+        if gender not in ("0", "1"):
+            raise ServiceError("FANQIE_GENDER_INVALID", "频道参数不正确。")
+        data = await self._request("categories", variables={"gender": gender})
+        return self._named_items(data, "category")
+
+    async def list_labels(self, gender: str) -> list[dict[str, str]]:
+        if gender not in ("0", "1"):
+            raise ServiceError("FANQIE_GENDER_INVALID", "频道参数不正确。")
+        data = await self._request("labels", variables={"gender": gender})
+        return self._named_items(data, "label")
+
+    async def list_books(self, *, fallback: bool = False) -> list[dict[str, str]]:
+        names = ["book_list", "books_fallback"] if fallback else ["book_list"]
+        last_error: ServiceError | None = None
+        for name in names:
+            try:
+                data = await self._request(name)
+            except ServiceError as exc:
+                if not fallback or exc.code == "FANQIE_AUTH":
+                    raise
+                last_error = exc
+                continue
+            books = self._named_items(data, "book")
+            if books or not fallback or name == "books_fallback":
+                return books
+        if last_error is not None:
+            raise last_error
+        return []
+
+    async def list_volumes(self, book_id: str) -> list[dict[str, str]]:
+        data = await self._request("volumes", variables={"book_id": str(book_id)})
+        return self._named_items(data, "volume")
+
+    async def probe(self) -> dict[str, Any]:
+        books = await self.list_books()
+        return {"ok": True, "book_count": len(books)}
+
+    async def create_book(
+        self,
+        *,
+        book_name: str,
+        gender: str,
+        abstract: str,
+        category_id: str,
+        label_ids: list[str] | str,
+        protagonist_1: str,
+        protagonist_2: str,
+        sign_pattern: str,
+    ) -> str:
+        if gender not in ("0", "1"):
+            raise ServiceError("FANQIE_GENDER_INVALID", "频道参数不正确。")
+        if sign_pattern not in ("0", "1"):
+            raise ServiceError("FANQIE_SIGN_PATTERN_INVALID", "签约模式只能选择连载签约或完结签约。")
+        name = re.sub(r"\s+", "", book_name).strip("《》\"'“”")
+        if len(name) < 2 or len(name) > 15:
+            raise ServiceError("FANQIE_BOOK_NAME_INVALID", "番茄书名需为 2 至 15 个字符，请先在书籍设置中修改。")
+        abstract_line = re.sub(r"\s+", " ", abstract).strip()
+        if len(abstract_line) < 50:
+            raise ServiceError("FANQIE_ABSTRACT_INVALID", "番茄简介至少需要 50 个字符，且必须为单行。")
+        if len(abstract_line) > 2000:
+            raise ServiceError("FANQIE_ABSTRACT_INVALID", "番茄简介过长，请压缩后再创建书籍。")
+        category_text = str(category_id).strip()
+        if not category_text:
+            raise ServiceError("FANQIE_CATEGORY_MISSING", "请先选择番茄分类。")
+        label_text = (
+            ",".join(str(item).strip() for item in label_ids if str(item).strip())
+            if isinstance(label_ids, (list, tuple))
+            else str(label_ids).strip()
+        )
+        p1, p2 = protagonist_1.strip()[:5], protagonist_2.strip()[:5]
+        if not p1:
+            raise ServiceError("FANQIE_PROTAGONIST_MISSING", "请填写番茄主角名，最多 5 个字符。")
+        fields = {
+            "book_name": name,
+            "gender": gender,
+            "abstract": abstract_line,
+            "category_id": category_text,
+            "label_ids": label_text,
+            "protagonist_1": p1,
+            "protagonist_2": p2,
+            "sign_pattern": sign_pattern,
+        }
+        data = await self._request("create_book", fields=fields)
+        book_id = self._scalar_id(self._extract_optional(data, "book_id"))
+        if not book_id:
+            raise ServiceError(
+                "FANQIE_BOOK_ID_MISSING",
+                "番茄没有返回书籍 ID。请先到番茄作家后台核对是否已创建，避免重复提交。",
+                needs_attention=True,
+            )
+        return book_id
+
+    async def _default_volume_from_data(self, data: Any, book_id: str) -> tuple[str, str]:
+        volume_id = self._scalar_id(self._extract_optional(data, "volume_id")) or ""
+        raw_name = self._extract_optional(data, "volume_name")
+        volume_name = str(raw_name) if raw_name not in (None, "") else ""
+        if isinstance(data, dict) and (not volume_id or not volume_name):
+            raw_volume_data = data.get("volume_data")
+            if isinstance(raw_volume_data, str):
+                try:
+                    raw_volume_data = json.loads(raw_volume_data)
+                except (json.JSONDecodeError, TypeError):
+                    raw_volume_data = None
+            entries: list[Any] = []
+            if isinstance(raw_volume_data, list):
+                entries = raw_volume_data
+            elif isinstance(raw_volume_data, dict):
+                entries = [raw_volume_data]
+            chosen = None
+            for entry in entries:
+                if isinstance(entry, dict) and volume_id and str(entry.get("volume_id")) == volume_id:
+                    chosen = entry
+                    break
+            if chosen is None and entries and isinstance(entries[0], dict):
+                chosen = entries[0]
+            if chosen is not None:
+                volume_id = volume_id or self._scalar_id(chosen.get("volume_id") or chosen.get("id")) or ""
+                volume_name = volume_name or str(chosen.get("volume_name") or chosen.get("name") or "")
+        if not volume_id:
+            volumes = await self.list_volumes(book_id)
+            if volumes:
+                volume_id, volume_name = volumes[0]["id"], volumes[0]["name"]
+        if not volume_id:
+            raise ServiceError(
+                "FANQIE_VOLUME_MISSING",
+                "番茄没有返回可用的分卷。请先在番茄作家后台为这本书创建分卷。",
+                needs_attention=True,
+            )
+        return volume_id, volume_name or "正文"
+
+    async def create_article(self, book_id: str) -> dict[str, str]:
+        data = await self._request("new_article", fields={"book_id": book_id})
+        item_id = self._scalar_id(self._extract_optional(data, "item_id"))
+        if not item_id and isinstance(data, (str, int)):
+            item_id = self._scalar_id(data)
+        if not item_id:
+            raise ServiceError(
+                "FANQIE_ITEM_ID_MISSING",
+                "番茄新建章节后没有返回章节 ID。请先到作家后台核对，避免重复创建草稿。",
+                needs_attention=True,
+            )
+        volume_id, volume_name = await self._default_volume_from_data(data, str(book_id))
+        return {"item_id": item_id, "volume_id": volume_id, "volume_name": volume_name}
+
+    async def publish_article(
+        self,
+        *,
+        book_id: str,
+        item_id: str,
+        title: str,
+        content_html: str,
+        volume_id: str,
+        volume_name: str,
+    ) -> str:
+        if not content_html.strip():
+            raise ServiceError("FANQIE_CONTENT_EMPTY", "章节正文为空，未提交发布。")
+        if len(title) < 2 or len(title) > 30:
+            raise ServiceError("FANQIE_CHAPTER_TITLE_INVALID", "番茄章节标题需为 2 至 30 个字符。")
+        if not book_id or not item_id or not volume_id:
+            raise ServiceError("FANQIE_PUBLISH_INPUT_INVALID", "发布信息不完整，未提交发布。")
+        send_values = {
+            "item_id": item_id,
+            "book_id": book_id,
+            "content": content_html,
+            "title": title,
+            "volume_id": volume_id,
+            "volume_name": volume_name or "正文",
+        }
+        data = await self._request("publish_article", fields=send_values, is_publish=True)
+        returned = self._scalar_id(self._extract_optional(data, "item_id"))
+        return returned or item_id

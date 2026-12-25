@@ -1,0 +1,136 @@
+{
+  "schema": 1,
+  "revision": 2,
+  "updated_at": "2026-12-26",
+  "base_url": "https://fanqienovel.com",
+  "common_params": {
+    "aid": "2503",
+    "app_name": "muye_novel"
+  },
+  "csrf_header": "X-Secsdk-Csrf-Token",
+  "headers": {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Origin": "https://fanqienovel.com",
+    "Referer": "https://fanqienovel.com/main/writer/",
+    "sec-ch-ua": "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": "\"Windows\"",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin"
+  },
+  "routes": {
+    "categories": {
+      "method": "GET",
+      "path": "/api/author/book/category_list/v0/",
+      "query": {"gender": "{gender}"}
+    },
+    "labels": {
+      "method": "GET",
+      "path": "/api/author/book/group_category_list/v0/",
+      "query": {"gender": "{gender}"}
+    },
+    "create_book": {
+      "method": "POST",
+      "path": "/api/author/book/create/v0/",
+      "query": {}
+    },
+    "book_list": {
+      "method": "GET",
+      "path": "/api/author/book/book_list/v0",
+      "query": {"page_index": "0", "page_count": "50"}
+    },
+    "books_fallback": {
+      "method": "GET",
+      "path": "/api/author/homepage/book_list/v0",
+      "query": {"page_index": "0", "page_count": "50"}
+    },
+    "new_article": {
+      "method": "POST",
+      "path": "/api/author/article/new_article/v0/",
+      "query": {}
+    },
+    "publish_article": {
+      "method": "POST",
+      "path": "/api/author/publish_article/v0/",
+      "query": {}
+    },
+    "volumes": {
+      "method": "GET",
+      "path": "/api/author/volume/volume_list/v1",
+      "query": {"book_id": "{book_id}"}
+    }
+  },
+  "forms": {
+    "create_book": {
+      "fields": {
+        "book_name": "book_name",
+        "gender": "gender",
+        "abstract": "abstract",
+        "category_id": "category_id",
+        "label_ids": "label_id_list",
+        "protagonist_1": "protagonist_name_1",
+        "protagonist_2": "protagonist_name_2",
+        "sign_pattern": "sign_pattern"
+      },
+      "fixed": {"original_type": "1"}
+    },
+    "new_article": {
+      "fields": {"book_id": "book_id"},
+      "fixed": {"need_reuse": "0"}
+    },
+    "publish_article": {
+      "fields": {
+        "item_id": "item_id",
+        "book_id": "book_id",
+        "content": "content",
+        "title": "title",
+        "volume_id": "volume_id",
+        "volume_name": "volume_name"
+      },
+      "fixed": {
+        "publish_status": "1",
+        "need_pay": "0",
+        "use_ai": "2",
+        "device_platform": "pc",
+        "speak_type": "0",
+        "timer_status": "0",
+        "timer_time": "0",
+        "timer_chapter_preview": "[]",
+        "has_chapter_ad": "false",
+        "chapter_ad_types": ""
+      }
+    }
+  },
+  "extract": {
+    "categories": ["data.category_list", "data"],
+    "labels": ["data.label_list", "data.group_list", "data"],
+    "book_list": ["data.book_list", "data.books", "data"],
+    "book_id": ["data.book_id", "data.bookId", "data"],
+    "item_id": ["data.item_id", "data.itemId", "data"],
+    "volume_id": ["data.volume_id", "data.volumeId", "data"],
+    "volume_name": ["data.volume_name", "data.volumeName"],
+    "volumes": ["data.volume_list", "data.volumes", "data"]
+  },
+  "item_fields": {
+    "category": {
+      "id": ["category_id", "id", "categoryId"],
+      "name": ["category_name", "name", "categoryName"]
+    },
+    "label": {
+      "id": ["label_id", "id", "labelId"],
+      "name": ["label_name", "name", "labelName"]
+    },
+    "book": {
+      "id": ["book_id", "id", "bookId"],
+      "name": ["book_name", "name", "bookName"]
+    },
+    "volume": {
+      "id": ["volume_id", "id", "volumeId"],
+      "name": ["volume_name", "name", "volumeName"]
+    }
+  },
+  "child_list_keys": ["label_list", "labels", "group_list", "category_list", "book_list", "volume_list"]
+}

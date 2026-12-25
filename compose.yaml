@@ -1,0 +1,42 @@
+name: autotomato-writer
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autotomato-writer:local
+    container_name: autotomato-writer
+    restart: unless-stopped
+    ports:
+      - "${ATW_PORT:-18080}:8000"
+    environment:
+      ATW_DATA_DIR: /data
+      ATW_DATABASE_URL: sqlite:////data/autotomato.db
+      ATW_FRONTEND_DIST: /app/frontend/dist
+      ATW_UPSTREAM_ROOT: /app/backend/upstream
+      ATW_BUNDLED_RULES_PATH: /app/rules/fanqie.json
+      ATW_NODE_BINARY: /usr/local/bin/node
+      ATW_RULE_FEED_URL: "${ATW_RULE_FEED_URL:-https://raw.githubusercontent.com/pymcn6/AutoTomatoWriter/main/rules/fanqie.json}"
+      ATW_RULE_REFRESH_HOURS: "${ATW_RULE_REFRESH_HOURS:-24}"
+      ATW_WORKER_ENABLED: "${ATW_WORKER_ENABLED:-true}"
+      ATW_COOKIE_SECURE: "${ATW_COOKIE_SECURE:-false}"
+      ATW_SESSION_DAYS: "${ATW_SESSION_DAYS:-7}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - atw-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  atw-data:

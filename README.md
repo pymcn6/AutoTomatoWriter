@@ -1,1 +1,103 @@
 # AutoTomatoWriter
+
+把 [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill) 的写书流程与番茄小说作者后台放进同一个网站：配置书籍、模型和番茄登录态，交给任务去规划、写作、检查字数并上传。
+
+项目提供完整源码、测试和 Docker Compose。默认单管理员、SQLite、直接 HTTP 提供服务。
+
+![番茄写作台工作台界面](docs/screenshots/dashboard.png)
+
+## 能做什么
+
+- 按书配置题材、卖点、角色、章节数、目标字数、完结或连载模式。
+- 添加多个 OpenAI 兼容模型，按规划、写作、修复、摘要、日历分配优先级和失败回退。
+- 后台任务逐章生成，调用上游脚本检查最低字数，保存进度，可暂停、恢复、取消和重试。
+- 先看规划再决定是否继续；也可手动确认规划后一直写到完稿。
+- 需要时创建番茄书、创建章节并发布。登录态和 API Key 加密保存，浏览器拿不到明文。
+- 发布结果不明时停在待确认，避免重复发章。
+- 番茄接口规则放在仓库的一个 JSON 文件里，服务会定时或手动拉取新版本。
+- 编辑风格、暗色模式、移动端布局和首次登录强制改密。
+
+## 快速开始
+
+需要 Docker Engine 与 Docker Compose v2。
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+docker compose exec app cat /data/initial-access-code.txt
+```
+
+打开 `http://服务器地址:18080`，输入上一步的随机初始授权码，按提示改成自己的访问码。初始码只在首次初始化时生成；改密后文件会删除。
+
+推荐顺序：
+
+1. 在“模型”里添加至少一个可用模型，并在“角色分工”中安排规划与写作模型。想先看流程可添加 `mock` 模型，它只生成结构完整的测试文本。
+2. 在“番茄账号”填入自己的 Cookie 与 `X-Secsdk-Csrf-Token`，点一次检测。
+3. 新建书籍。可先开启“规划后暂停”，确认规划后再继续。
+4. 在任务页看进度与日志；章节写好后可自动发布，也可在书稿里手动发布或重试。
+
+首次登录强制改密，没有所有部署通用的默认密码。若要让公网访问，请先读[部署说明](docs/DEPLOY.md)里关于 HTTP 明文传输的提示。
+
+## 在线更新规则
+
+修改 GitHub 仓库中的 [`rules/fanqie.json`](rules/fanqie.json)，把顶层 `revision` 加一后提交到 `main` 分支。运行中的服务默认每 24 小时拉取一次，也可在“规则与更新”点击检查。只接受合法且更高版本的规则；同一版本改内容会被拒绝，旧版本继续生效。
+
+这只更新番茄接口的路径、表单字段、响应提取方式和固定请求头。后端程序与前端页面不会热更新，改代码后要重新构建镜像。详细字段见[规则说明](docs/RULES.md)。
+
+## 常用操作
+
+```bash
+docker compose ps
+docker compose logs -f app
+docker compose restart app
+docker compose up -d --build   # 改代码或升级后重建
+```
+
+数据都在命名卷 `atw-data` 中：SQLite 数据库、主密钥、首次授权码文件和每本书的 Markdown 工作区。升级镜像前请先备份整个卷，见[部署说明](docs/DEPLOY.md)。
+
+## 配置
+
+Compose 会读取项目根目录的 `.env`。常用变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ATW_PORT` | `18080` | 宿主机端口 |
+| `ATW_RULE_FEED_URL` | 本仓库 `main` 分支的 `rules/fanqie.json` | 规则更新源 |
+| `ATW_RULE_REFRESH_HOURS` | `24` | 自动检查间隔，设为 `0` 可关闭定时拉取 |
+| `ATW_WORKER_ENABLED` | `true` | 是否运行写作与发布队列 |
+| `ATW_COOKIE_SECURE` | `false` | 仅 HTTPS 时设为 `true` |
+| `ATW_SESSION_DAYS` | `7` | 登录会话有效天数 |
+
+其余 `ATW_*` 变量见 [backend/app/config.py](backend/app/config.py)。
+
+## 本地开发
+
+后端需要 Python 3.12，前端构建和上游字数检查需要 Node 22 或更新版本。
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r backend/requirements-dev.txt
+cd backend
+../.venv/Scripts/python -m pytest
+
+cd ../frontend
+pnpm install
+pnpm run dev
+```
+
+Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`。前端开发服务器位于 `http://localhost:5173`，后端接口默认在 `http://127.0.0.1:8000`。更完整的说明见[使用说明](docs/USAGE.md)。
+
+## 文档
+
+- [使用说明](docs/USAGE.md)
+- [部署与备份](docs/DEPLOY.md)
+- [规则更新](docs/RULES.md)
+- [安全说明](SECURITY.md)
+- [第三方署名与许可](THIRD_PARTY_NOTICES.md)
+- [开发接口约定](docs/api-contract.md)
+
+## 说明与署名
+
+写作方法、阶段提示词、字数检查与项目校验来自 [PenglongHuang/chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)（MIT）。番茄作者后台的接口行为参考 [fuhei/tomato-writer-mcp](https://github.com/fuhei/tomato-writer-mcp)，Python 适配层重写，没有打包对方源码。完整署名与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+本项目以 MIT 许可发布。使用前请确认你拥有相关账号的授权，并遵守番茄平台规则和所在地法律。平台接口会变化，作者不对账号处罚、内容发布结果或模型生成质量作保证。

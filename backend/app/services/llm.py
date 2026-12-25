@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..config import Settings
+from ..errors import ServiceError
+from ..models import LLMModel, RoleRoute
+from ..security import SecretBox
+from .mock_llm import mock_content
+
+
+@dataclass
+class LLMResult:
+    text: str
+    model_id: int
+    model_name: str
+    provider: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    finish_reason: str | None = None
+
+
+def resolve_models_for_role(session: Session, role: str) -> list[LLMModel]:
+    stmt = (
+        select(LLMModel)
+        .join(RoleRoute, RoleRoute.model_id == LLMModel.id)
+        .where(RoleRoute.role == role, LLMModel.enabled.is_(True))
+        .order_by(RoleRoute.priority.asc(), LLMModel.id.asc())
+    )
+    return list(session.scalars(stmt).unique().all())
+
+
+def resolve_model_for_role(session: Session, role: str) -> LLMModel:
+    models = resolve_models_for_role(session, role)
+    if not models:
+        raise ServiceError(
+            "MODEL_NOT_CONFIGURED",
+            f"角色「{role}」尚未分配可用模型，请先在「模型路由」中配置。",
+        )
+    return models[0]
+
+
+def chat_completions_url(base_url: str) -> str:
+    value = (base_url or "").strip().rstrip("/")
+    if not value:
+        raise ServiceError("MODEL_BASE_URL", "模型 Base URL 不能为空。")
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ServiceError("MODEL_BASE_URL", "模型 Base URL 必须是 http(s) 地址。")
+    if value.endswith("/chat/completions"):
+        return value
+    if parsed.path in {"", "/"}:
+        return value + "/v1/chat/completions"
+    return value + "/chat/completions"
+
+
+def _response_text(payload: dict[str, Any]) -> tuple[str, str | None]:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ServiceError("LLM_EMPTY_RESPONSE", "模型返回中没有 choices。", retryable=True)
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        pieces: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                pieces.append(block["text"])
+            elif isinstance(block, str):
+                pieces.append(block)
+        text = "\n".join(pieces)
+    else:
+        text = ""
+    text = text.strip()
+    if not text:
+        raise ServiceError(
+            "LLM_EMPTY_RESPONSE",
+            "模型返回了空内容；请确认该模型支持 Chat Completions，或稍后重试。",
+            retryable=True,
+        )
+    return text, first.get("finish_reason")
+
+
+def _error_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text.strip()[:350]
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str):
+                return message[:350]
+        for key in ("message", "detail"):
+            if isinstance(payload.get(key), str):
+                return payload[key][:350]
+    return response.text.strip()[:350]
+
+
+class LLMService:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        tries: int = 3,
+    ) -> None:
+        self.settings = settings
+        self.transport = transport
+        self.sleep = sleep
+        self.tries = tries
+        self.secret_box = SecretBox(settings.master_key_path)
+
+    async def complete_for_role(
+        self,
+        session: Session,
+        role: str,
+        messages: list[dict[str, str]],
+        *,
+        mock_kind: str,
+        mock_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResult:
+        model = resolve_model_for_role(session, role)
+        return await self.complete_with_model(
+            model,
+            messages,
+            mock_kind=mock_kind,
+            mock_context=mock_context,
+            max_tokens=max_tokens,
+        )
+
+    async def complete_with_model(
+        self,
+        model: LLMModel,
+        messages: list[dict[str, str]],
+        *,
+        mock_kind: str = "test",
+        mock_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        json_mode: bool = True,
+    ) -> LLMResult:
+        """调用指定模型；不访问数据库，调用方按需传入已加载的模型对象。"""
+        if model.provider == "mock":
+            return LLMResult(
+                text=mock_content(mock_kind, mock_context),
+                model_id=model.id,
+                model_name=model.model_name,
+                provider=model.provider,
+            )
+        api_key = self.secret_box.decrypt(model.api_key_encrypted)
+        if not api_key:
+            raise ServiceError(
+                "LLM_KEY_MISSING",
+                f"模型「{model.name}」缺少 API Key，请在模型设置中补充。",
+            )
+        url = chat_completions_url(model.base_url or "")
+        payload: dict[str, Any] = {
+            "model": model.model_name,
+            "messages": messages,
+            "temperature": model.temperature,
+            "max_tokens": max_tokens or model.max_output_tokens,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        timeout = max(5.0, float(model.timeout_seconds))
+        last_error: ServiceError | None = None
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+            transport=self.transport,
+            follow_redirects=False,
+        ) as client:
+            for attempt in range(self.tries):
+                try:
+                    response = await self._post_with_compat(client, url, headers, payload)
+                except httpx.TimeoutException:
+                    last_error = ServiceError(
+                        "LLM_TIMEOUT",
+                        f"模型「{model.name}」响应超时（{int(timeout)} 秒）。",
+                        retryable=True,
+                    )
+                except httpx.RequestError:
+                    last_error = ServiceError(
+                        "LLM_NETWORK",
+                        f"无法连接模型「{model.name}」，请检查 Base URL 或网络。",
+                        retryable=True,
+                    )
+                else:
+                    code = response.status_code
+                    if code == 200:
+                        try:
+                            data = response.json()
+                        except ValueError as exc:
+                            raise ServiceError(
+                                "LLM_BAD_RESPONSE", "模型接口返回了非 JSON 响应。"
+                            ) from exc
+                        if not isinstance(data, dict):
+                            raise ServiceError("LLM_BAD_RESPONSE", "模型接口响应格式异常。")
+                        text, finish_reason = _response_text(data)
+                        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                        return LLMResult(
+                            text=text,
+                            model_id=model.id,
+                            model_name=model.model_name,
+                            provider=model.provider,
+                            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                            completion_tokens=int(usage.get("completion_tokens") or 0),
+                            finish_reason=finish_reason,
+                        )
+                    detail = _error_message(response)
+                    if code in {401, 403}:
+                        raise ServiceError(
+                            "LLM_AUTH",
+                            f"模型「{model.name}」鉴权失败（HTTP {code}），请检查 API Key：{detail}",
+                        )
+                    if code == 429:
+                        last_error = ServiceError(
+                            "LLM_RATE_LIMIT",
+                            f"模型「{model.name}」请求受限（HTTP 429）。",
+                            retryable=True,
+                        )
+                    elif code >= 500:
+                        last_error = ServiceError(
+                            "LLM_UPSTREAM",
+                            f"模型「{model.name}」上游暂时不可用（HTTP {code}）。",
+                            retryable=True,
+                        )
+                    elif code in {400, 404, 422}:
+                        raise ServiceError(
+                            "LLM_REQUEST_INVALID",
+                            f"模型「{model.name}」拒绝了请求（HTTP {code}）：{detail}",
+                        )
+                    else:
+                        raise ServiceError(
+                            "LLM_HTTP_ERROR",
+                            f"模型「{model.name}」返回 HTTP {code}：{detail}",
+                        )
+                if attempt < self.tries - 1:
+                    await self.sleep(min(4.0, 0.8 * (2**attempt)))
+        assert last_error is not None
+        raise last_error
+
+    async def _post_with_compat(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> httpx.Response:
+        """Some OpenAI-compatible gateways lack newer optional request fields."""
+
+        response = await client.post(url, headers=headers, json=payload)
+        if response.status_code != 400:
+            return response
+        detail = _error_message(response).lower()
+        changed = False
+        if "response_format" in detail or "json_object" in detail:
+            payload.pop("response_format", None)
+            changed = True
+        if "max_tokens" in detail and ("max_completion_tokens" in detail or "unsupported" in detail):
+            payload["max_completion_tokens"] = payload.pop("max_tokens", None)
+            if payload["max_completion_tokens"] is None:
+                payload.pop("max_completion_tokens", None)
+            changed = True
+        if changed:
+            return await client.post(url, headers=headers, json=payload)
+        return response

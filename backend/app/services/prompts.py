@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from typing import Any
+
+from ..config import Settings
+from ..models import Book
+
+
+@lru_cache(maxsize=64)
+def _doc_cached(root: str, relative: str) -> str:
+    from pathlib import Path
+
+    path = Path(root) / relative
+    return path.read_text(encoding="utf-8").strip()
+
+
+def doc(settings: Settings, relative: str) -> str:
+    return _doc_cached(str(settings.upstream_root / "novelist"), relative)
+
+
+def book_brief(book: Book) -> dict[str, Any]:
+    return {
+        "title": book.title,
+        "synopsis": book.synopsis,
+        "genre": book.genre,
+        "audience": "男频" if book.audience == "male" else "女频",
+        "tone": book.tone,
+        "core_hook": book.core_hook,
+        "setting": book.setting,
+        "protagonist": book.protagonist,
+        "supporting": book.supporting,
+        "main_conflict": book.main_conflict,
+        "innovation": book.innovation,
+        "extra_notes": book.extra_notes,
+        "total_chapters": book.total_chapters,
+        "min_words_per_chapter": book.min_words_per_chapter,
+        "target_words_per_chapter": book.target_words_per_chapter,
+        "sign_pattern": "完结签约，最后一章应完成主线并收束主要伏笔"
+        if book.sign_pattern == "1"
+        else "连载签约，本卷末要有阶段收束并保留继续追读的动力",
+    }
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _system(docs: list[str]) -> str:
+    return (
+        "你是 AutoTomatoWriter 的中文长篇小说写作代理。以下内置的是上游 chinese-novelist-skill 的写作规则，"
+        "必须遵守。现在由网站自动执行流程：用户不会在对话中出现，不要提问、不要等待确认、不要输出 TODO。\n"
+        "输出必须是可被程序解析的单个 JSON 对象，禁止 Markdown 代码块、前后说明或注释。\n"
+        "文字自然、具体、克制；不要堆砌形容词和空泛总结，不要出现 AI 痕迹。\n\n"
+        + "\n\n".join(docs)
+    )
+
+
+PLAN_SHAPE = {
+    "main_suspense": "贯穿全书的主悬念（1-3 句）",
+    "world_rules": "世界运行规则、时空背景、限制与代价（具体可执行）",
+    "style_guide": "可执行的文风基准：视角、句式、节奏、对话比例、禁区",
+    "characters": [
+        {
+            "name": "姓名",
+            "role": "主角/搭档/对手等",
+            "identity": "身份",
+            "appearance": "可说清的特征",
+            "personality": "性格与行为习惯",
+            "motivation": "想要什么",
+            "arc": "人物弧光",
+            "relationships": "与主要人物的关系",
+            "notes": "备注，可为空字符串",
+        }
+    ],
+    "foreshadowing_overview": "计划埋设与回收的伏笔",
+    "chapters": [
+        {
+            "chapterNumber": 1,
+            "title": "2-24 字的章标题，不要带第N章前缀",
+            "core_event": "本章核心事件，只写本章发生的事",
+            "emotional_arc": "本章情绪变化",
+            "chapter_goal": "本章要完成的剧情或人物目标",
+            "reader_expectation": "读者读完本章想继续看什么",
+            "suspense_hook": "章末钩子",
+            "ending_state": "结尾时人物关系、信息差或处境的变化",
+        }
+    ],
+}
+
+CHAPTER_SHAPE = {
+    "opening": "50-150 字左右的章首引子，制造悬念",
+    "body": "正文，使用中文段落和对话，段落之间用 \\n\\n 分隔",
+    "ending_hook": "一句话或一小段章末钩子，会另外附在正文之后",
+    "notes": {
+        "next_preview": "下章预告，1-2 句",
+        "foreshadowing": "本章埋下或推进的伏笔，没有就写无",
+        "new_terms": "本章首次出现的设定名词，没有就写无",
+    },
+}
+
+REVISION_SHAPE = {
+    "opening": "修订后的章首引子",
+    "body": "修订后的完整正文",
+    "ending_hook": "修订后的章末钩子",
+    "notes": {"next_preview": "下章预告", "foreshadowing": "伏笔标记", "new_terms": "新名词登记"},
+    "change_note": "一句话说明改了什么",
+}
+
+
+def planning_messages(book: Book, settings: Settings) -> list[dict[str, str]]:
+    docs = [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/flows/phase2-planning.md"),
+        doc(settings, "references/guides/outline-template.md"),
+        doc(settings, "references/guides/character-template.md"),
+        doc(settings, "references/guides/title-guide.md"),
+    ]
+    instructions = (
+        "\n\n## 本次任务\n"
+        "用户已经完成书籍配置，请直接生成全书设定和分章规划。不要重新提问，不要要求确认，不要调用工具。\n"
+        f"必须输出恰好 {book.total_chapters} 章，chapterNumber 从 1 连续到 {book.total_chapters}。"
+        "每章只承担该章自己的推进，不把同一事件重复写成多章。所有主要人物的小传与动机要能支撑全书。\n"
+        "请只输出以下结构的 JSON（示例中的文字必须换成你的创作）：\n"
+        + _json(PLAN_SHAPE)
+    )
+    user = (
+        "书籍设置：\n" + _json(book_brief(book))
+        + "\n\n写作计划要求：章节大纲请覆盖完整的起承转合；最后一章必须对应签约模式的要求。"
+    )
+    return [
+        {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def _previous_block(previous_summaries: list[dict[str, Any]]) -> str:
+    if not previous_summaries:
+        return "这是第一章，没有前情摘要。"
+    lines = []
+    for entry in previous_summaries[-5:]:
+        lines.append(
+            f"- 第{entry.get('chapter_number')}章《{entry.get('title', '')}》："
+            f"{entry.get('chapter_summary', '')} 关键事件："
+            f"{'；'.join(entry.get('key_events', []) or [])}。"
+            f"人物状态：{entry.get('character_states', '')}。"
+            f"未解线索：{entry.get('open_threads', '') or '无'}。"
+        )
+    return "\n".join(lines)
+
+
+def _chapter_context(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str = "",
+) -> str:
+    characters = [
+        {
+            "name": c.get("name"),
+            "role": c.get("role"),
+            "identity": c.get("identity"),
+            "personality": c.get("personality"),
+            "motivation": c.get("motivation"),
+            "arc": c.get("arc"),
+            "relationships": c.get("relationships"),
+        }
+        for c in story_plan.get("characters", [])
+    ]
+    titles = [
+        f"第{c.get('chapterNumber')}章 {c.get('title')}"
+        for c in story_plan.get("chapters", [])
+    ]
+    payload = {
+        "book": book_brief(book),
+        "main_suspense": story_plan.get("main_suspense", ""),
+        "world_rules": story_plan.get("world_rules", ""),
+        "style_guide": story_plan.get("style_guide", ""),
+        "foreshadowing_overview": story_plan.get("foreshadowing_overview", ""),
+        "characters": characters,
+        "all_chapter_titles": titles,
+        "current_chapter": chapter_plan,
+    }
+    context = _json(payload)
+    extras = (
+        "\n\n最近几章摘要（保持事实、称呼、关系与线索连续）：\n"
+        + _previous_block(previous_summaries)
+    )
+    if foreshadowing_excerpt:
+        extras += "\n\n伏笔追踪摘录（只承接已发生的事实，不要机械复述）：\n" + foreshadowing_excerpt
+    return context + extras
+
+
+def writer_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    docs = [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/guides/chapter-guide.md"),
+        doc(settings, "references/guides/chapter-template.md"),
+    ]
+    n = int(chapter_plan["chapterNumber"])
+    min_words = int(book.min_words_per_chapter)
+    target_words = int(book.target_words_per_chapter)
+    instructions = (
+        f"\n\n## 本次写作任务\n现在只写第 {n} 章《{chapter_plan.get('title')}》。严格按当前分章规划、人物设定与文风基准写。"
+        "不要写后续章节，不要复述上一章，不要把大纲原句当正文。\n"
+        f"本章正文要有 {min_words} 字以上，目标约 {target_words} 字。字数由独立脚本判定；"
+        "若只达到下限但情节已经很完整，可以不低于下限即可。不要为凑字数堆叠无意义重复。\n"
+        "章首引子要制造进入本章的悬念，正文要有具体的动作、环境、对话与人物反应，结尾必须留下明确的追读钩子。\n"
+        "只输出以下结构的 JSON：\n" + _json(CHAPTER_SHAPE)
+    )
+    user = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
+    return [
+        {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def expand_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str,
+    current_draft: dict[str, Any],
+    current_words: int,
+    goal_words: int,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    docs = [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/guides/content-expansion.md"),
+        doc(settings, "references/guides/chapter-template.md"),
+    ]
+    n = int(chapter_plan["chapterNumber"])
+    instructions = (
+        f"\n\n## 本次任务：定向扩充第 {n} 章\n当前纯正文有效字数约 {current_words}，本书下限 {book.min_words_per_chapter}，"
+        f"规划目标约 {book.target_words_per_chapter}。请在保留现有情节、事实和有效文字的前提下扩写，"
+        f"使至少 {goal_words} 字，且绝不低于 {book.min_words_per_chapter} 字。\n"
+        "优先补足：人物在冲突中的具体反应、动作与感官细节、有潜台词的对话、场景中的阻力、因果衔接。"
+        "不要复述大纲，不要增加与后续章节冲突的新事件，不要机械重复句子。\n"
+        "返回修订后的完整章节（不是增量片段），只输出以下结构的 JSON：\n" + _json(REVISION_SHAPE)
+    )
+    context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
+    user = context + "\n\n当前章节草稿（JSON）：\n" + _json(current_draft)
+    return [
+        {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def repair_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str,
+    current_draft: dict[str, Any],
+    feedback: str,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    docs = [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/guides/chapter-guide.md"),
+        doc(settings, "references/guides/chapter-template.md"),
+    ]
+    n = int(chapter_plan["chapterNumber"])
+    instructions = (
+        f"\n\n## 本次任务：修正第 {n} 章\n独立质量检查未通过，问题如下：\n{feedback}\n"
+        "只修正这些问题，尽量保留原有情节与有效文字。若涉及字数不足，必须保留原有正文并作定向扩充。"
+        "不要增加超出当前章节规划的重大事件，不要改变已确定的人物动机。\n"
+        "返回修订后的完整章节，只输出以下结构的 JSON：\n" + _json(REVISION_SHAPE)
+    )
+    context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
+    user = context + "\n\n当前章节草稿（JSON）：\n" + _json(current_draft)
+    return [
+        {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def summary_messages(
+    book: Book,
+    chapter_plan: dict[str, Any],
+    chapter_markdown: str,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    template = doc(settings, "references/guides/summary-template.md")
+    shape = {
+        "chapter_summary": "本章事实摘要 100-250 字",
+        "key_events": ["关键事件，2-6 条"],
+        "character_states": "人物状态与关系变化",
+        "new_settings": "新增设定或名词，没有写无",
+        "open_threads": "尚未回收的伏笔与悬念",
+    }
+    system = (
+        "你负责维护长篇小说的事实摘要，供后续章节保持连续性。只记录已发生的事实，不推测后续剧情，不评价文笔。\n"
+        "参考上游摘要模板：\n" + template + "\n\n只输出如下 JSON：\n" + _json(shape)
+    )
+    user = (
+        f"书名：《{book.title}》\n第{chapter_plan['chapterNumber']}章《{chapter_plan['title']}》\n\n"
+        + chapter_markdown
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def calendar_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    approved_at: str,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    shape = {
+        "windows": [
+            {"time_window": "具体日期 + 时段", "conflict": "适合发布的情节冲突", "hook": "对应的追读钩子"}
+        ]
+    }
+    system = (
+        "你是网络小说的更新节奏编辑。请根据全书题材与章节安排，为批准日之后 7 天设计 3-5 个适合发布的时间窗口。"
+        "只给发布节奏建议，不保证平台审核或流量结果。时区固定为 Asia/Shanghai。只输出 JSON：\n"
+        + _json(shape)
+    )
+    titles = [c.get("title") for c in story_plan.get("chapters", [])[:20]]
+    user = (
+        f"批准时间：{approved_at}（Asia/Shanghai）\n书名：《{book.title}》\n题材：{book.genre}\n"
+        f"基调：{book.tone}\n核心钩子：{book.core_hook}\n总章数：{book.total_chapters}\n前 20 章标题：{'、'.join(str(t) for t in titles)}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
