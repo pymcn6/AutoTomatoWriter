@@ -457,9 +457,8 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     payload = JSON.stringify(body);
   }
 
-  let response: Response;
-  try {
-    response = await fetch(path, {
+  const send = () =>
+    fetch(path, {
       method,
       headers,
       body: payload,
@@ -467,6 +466,16 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       cache: "no-store",
       signal,
     });
+
+  let response: Response;
+  try {
+    response = await send();
+    // 部分反向代理刚重连时会把写请求返回成 HTML 404。请求没有到应用，稍后重放一次。
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (method !== "GET" && response.status === 404 && contentType.includes("text/html")) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      response = await send();
+    }
   } catch (error) {
     if (isAbortError(error)) throw error;
     throw new ApiError(0, "NETWORK_ERROR", "无法连接服务，请确认服务已启动后重试。");
