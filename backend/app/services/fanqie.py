@@ -232,10 +232,27 @@ def chapter_markdown_to_plain_text(markdown: str) -> str:
 
     source = markdown.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
     sections: dict[str, list[str]] = {}
+    chapter_title: str | None = None
     current: str | None = None
     current_rank = -1
     found_public = False
-    for raw_line in source.split("\n"):
+    source_lines = source.split("\n")
+    for raw_line in source_lines:
+        probe = raw_line.strip()
+        if not probe:
+            continue
+        # 仅把正文模板最开头的章题 H1 纳入公开正文；正文内的 # 仍按原逻辑处理。
+        if probe.startswith("# ") and not probe.startswith("# 本章"):
+            candidate = probe[2:].strip()
+            if re.match(
+                r"^(?:第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*章|chapter\s*\d+)"
+                r"(?:[ \t]+|[：:、.．·—\-]+)\s*\S",
+                candidate,
+                flags=re.IGNORECASE,
+            ):
+                chapter_title = candidate
+        break
+    for raw_line in source_lines:
         line = raw_line.rstrip()
         heading = _TEMPLATE_HEADING.fullmatch(line)
         if heading:
@@ -259,6 +276,8 @@ def chapter_markdown_to_plain_text(markdown: str) -> str:
     if not found_public:
         return markdown
     chosen: list[str] = []
+    if chapter_title:
+        chosen.append(chapter_title)
     for name in _PUBLIC_SECTIONS:
         chosen.extend(sections.get(name, []))
     return "\n".join(chosen)

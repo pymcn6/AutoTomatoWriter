@@ -9,7 +9,14 @@ from app.services.fanqie import (
     draft_plain_text,
     plain_text_to_html,
 )
-from app.services.novel import ChapterNotes, DraftPayload, render_chapter
+from app.services.novel import (
+    ChapterNotes,
+    DraftPayload,
+    chapter_heading,
+    chinese_chapter_number,
+    render_chapter,
+    with_chapter_heading,
+)
 from app.worker import build_publication
 
 
@@ -73,6 +80,7 @@ def test_template_chapter_snapshot_keeps_subheadings_lists_topics_and_ending_hoo
 
     plain = chapter_markdown_to_plain_text(markdown)
     assert _nonblank_lines(plain) == [
+        "第三章 雨夜来信",
         "> 暴雨封城，<b>钟楼</b>下多了一封没有署名的信。",
         "> ## 引子里的二级标题",
         "> #悬疑# #雨夜#",
@@ -93,6 +101,7 @@ def test_template_chapter_snapshot_keeps_subheadings_lists_topics_and_ending_hoo
 
     rendered = plain_text_to_html(plain)
     assert rendered == _paragraphs(
+        "第三章 雨夜来信",
         "暴雨封城，&lt;b&gt;钟楼&lt;/b&gt;下多了一封没有署名的信。",
         "引子里的二级标题",
         "#悬疑# #雨夜#",
@@ -118,7 +127,7 @@ def test_template_chapter_snapshot_keeps_subheadings_lists_topics_and_ending_hoo
     # 发布器实际使用的快照必须与上面逐字一致，而不只是“包含某段文字”。
     snapshot = build_publication(
         SimpleNamespace(id=41),
-        SimpleNamespace(id=97, title="雨夜来信", content_md=markdown),
+        SimpleNamespace(id=97, chapter_number=3, title="雨夜来信", content_md=markdown),
     )
     assert snapshot.title == "雨夜来信"
     assert snapshot.content_text == plain
@@ -152,6 +161,7 @@ def test_body_subheadings_do_not_switch_template_sections():
     )
     plain = chapter_markdown_to_plain_text(markdown)
     assert _nonblank_lines(plain) == [
+        "第2章 试炼",
         "> 引子第一行。",
         "> 引子第二行。",
         "正文第一段。",
@@ -170,6 +180,7 @@ def test_body_subheadings_do_not_switch_template_sections():
 
     rendered = plain_text_to_html(plain)
     assert rendered == _paragraphs(
+        "第2章 试炼",
         "引子第一行。",
         "引子第二行。",
         "正文第一段。",
@@ -210,6 +221,7 @@ def test_template_like_subheadings_inside_body_stay_in_the_body():
     )
     plain = chapter_markdown_to_plain_text(markdown)
     assert _nonblank_lines(plain) == [
+        "第3章 回声",
         "> 引子。",
         "正文开始。",
         "## 正文",
@@ -225,6 +237,7 @@ def test_template_like_subheadings_inside_body_stay_in_the_body():
     assert plain.rstrip().endswith("钩子必须在最后。")
     assert "概要不应发布" not in plain and "作者备注不要发布" not in plain
     assert plain_text_to_html(plain) == _paragraphs(
+        "第3章 回声",
         "引子。",
         "正文开始。",
         "正文",
@@ -346,3 +359,90 @@ def test_markdown_without_template_sections_is_still_published_as_paragraphs():
     plain = chapter_markdown_to_plain_text(markdown)
     assert plain == markdown
     assert plain_text_to_html(plain) == _paragraphs("旧稿标题", "第一段。", "小标题", "第二段。")
+
+
+@pytest.mark.parametrize(
+    ("number", "expected"),
+    [
+        (1, "一"),
+        (10, "十"),
+        (11, "十一"),
+        (20, "二十"),
+        (21, "二十一"),
+        (100, "一百"),
+        (101, "一百零一"),
+        (110, "一百一十"),
+        (111, "一百一十一"),
+        (1000, "一千"),
+        (1001, "一千零一"),
+        (1010, "一千零一十"),
+        (10000, "一万"),
+        (10001, "一万零一"),
+        (10010, "一万零一十"),
+        (10100, "一万零一百"),
+        (11000, "一万一千"),
+        (11001, "一万一千零一"),
+        (100000, "十万"),
+        (100001, "十万零一"),
+        (110000, "十一万"),
+        (1000001, "一百万零一"),
+        (101000000, "一亿零一百万"),
+    ],
+)
+def test_chinese_chapter_numbers_use_ordinal_reading(number, expected):
+    assert chinese_chapter_number(number) == expected
+
+
+def test_chapter_heading_preserves_title_without_duplicate_prefix():
+    assert chapter_heading(1, "初入雨夜") == "第一章 初入雨夜"
+    assert chapter_heading(10, "第10章：回信") == "第十章 回信"
+    assert chapter_heading(101, "旧信") == "第一百零一章 旧信"
+
+
+@pytest.mark.parametrize(
+    "generated_opening",
+    [
+        "第3章：雨夜来信\n\n暴雨封城，钟楼下多了一封没有署名的信。",
+        "# 第三章 雨夜来信\n\n暴雨封城，钟楼下多了一封没有署名的信。",
+        "**第三章 雨夜来信**\n\n暴雨封城，钟楼下多了一封没有署名的信。",
+    ],
+)
+def test_ai_chapter_heading_is_normalized_and_rendered_once(generated_opening):
+    normalized = with_chapter_heading(generated_opening, 3, "雨夜来信")
+    assert normalized == "第三章 雨夜来信\n\n暴雨封城，钟楼下多了一封没有署名的信。"
+    # 重试、扩写、审校或重试发布重复经过规范层时必须幂等。
+    assert with_chapter_heading(normalized, 3, "雨夜来信") == normalized
+
+    draft = DraftPayload(
+        opening=normalized,
+        body="她沿着湿漉漉的台阶往上走，身后的钟声停了。雨幕里有人叫出她从未告诉别人的名字。",
+        ending_hook="那封信的落款，正是明天的她。",
+    )
+    markdown = render_chapter(draft, 3, "雨夜来信")
+    assert markdown.startswith("# 第三章 雨夜来信\n\n")
+    assert markdown.count("第三章 雨夜来信") == 1
+    assert "> 暴雨封城" in markdown
+    plain = chapter_markdown_to_plain_text(markdown)
+    assert _nonblank_lines(plain)[0] == "第三章 雨夜来信"
+    assert plain.count("第三章 雨夜来信") == 1
+    assert plain_text_to_html(plain).startswith("<p>第三章 雨夜来信</p>")
+
+
+def test_publication_canonicalizes_unpublished_legacy_heading_once():
+    markdown = (
+        "# 第12章：旧信\n\n"
+        "## 本章概要\n\n"
+        "- **本章悬念**：不要发布。\n\n"
+        "## 章首引子\n\n"
+        "> 引子。\n\n"
+        "## 正文\n\n"
+        "正文。\n"
+    )
+    snapshot = build_publication(
+        SimpleNamespace(id=41),
+        SimpleNamespace(id=97, chapter_number=12, title="旧信", content_md=markdown),
+    )
+    assert snapshot.title == "旧信"
+    assert snapshot.content_text.startswith("第十二章 旧信\n\n")
+    assert snapshot.content_text.count("旧信") == 1
+    assert snapshot.content_html.startswith("<p>第十二章 旧信</p>")

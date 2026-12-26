@@ -142,7 +142,16 @@ _PREFIX = re.compile(
     r"^\s*(?:第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*章|chapter\s*\d+)[\s:：、.．\-—·]*",
     re.IGNORECASE,
 )
+_CHAPTER_HEADING_LINE = re.compile(
+    r"^\s*(?:>\s*)?(?:#{1,6}[ \t]+)?(?:\*\*)?"
+    r"(?:第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*章|chapter\s*\d+)"
+    r"(?:[ \t]+|[：:、.．·—\-]+)\s*\S.*$",
+    re.IGNORECASE,
+)
 _UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_CHINESE_DIGITS = "零一二三四五六七八九"
+_CHINESE_FOUR_DIGIT_UNITS = ("", "十", "百", "千")
+_CHINESE_SECTION_UNITS = ("", "万", "亿", "万亿")
 
 
 def clean_title(title: str, chapter_number: int | None = None) -> str:
@@ -151,6 +160,87 @@ def clean_title(title: str, chapter_number: int | None = None) -> str:
     if chapter_number is not None:
         value = value[:24].strip(" -—_:：")
     return value
+
+
+def chinese_chapter_number(number: int) -> str:
+    """将常见章节号写成不带“第/章”的中文数字，例如 101 -> 一百零一。"""
+
+    if number < 0 or number > 9_999_999_999_999_999:
+        return str(number)
+    if number == 0:
+        return _CHINESE_DIGITS[0]
+
+    def four_digits(value: int) -> str:
+        parts: list[str] = []
+        zero_pending = False
+        for position in range(3, -1, -1):
+            digit = (value // (10**position)) % 10
+            if digit == 0:
+                if parts:
+                    zero_pending = True
+                continue
+            if zero_pending:
+                parts.append("零")
+                zero_pending = False
+            parts.append(_CHINESE_DIGITS[digit] + _CHINESE_FOUR_DIGIT_UNITS[position])
+        return "".join(parts)
+
+    sections: list[int] = []
+    remaining = number
+    while remaining:
+        sections.append(remaining % 10_000)
+        remaining //= 10_000
+
+    parts: list[str] = []
+    zero_pending = False
+    for index in range(len(sections) - 1, -1, -1):
+        section = sections[index]
+        if section == 0:
+            if parts:
+                zero_pending = True
+            continue
+        if parts and (zero_pending or section < 1_000):
+            parts.append("零")
+        parts.append(four_digits(section) + _CHINESE_SECTION_UNITS[index])
+        zero_pending = False
+    value = "".join(parts)
+    # 10–19 在序数中写“十、十一…”而不是“一十、一十一…”。
+    if value.startswith("一十"):
+        value = value[1:]
+    return value
+
+
+def chapter_heading(chapter_number: int, title: str) -> str:
+    """返回章节正文使用的规范首行，例如“第一百零一章 旧信”。"""
+
+    number = int(chapter_number)
+    cleaned = clean_title(title, number)
+    return f"第{chinese_chapter_number(number)}章 {cleaned}".rstrip()
+
+
+def _without_leading_chapter_headings(text: str) -> str:
+    lines = (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .lstrip("\ufeff")
+        .strip()
+        .split("\n")
+    )
+    while lines:
+        first = lines[0].strip()
+        if not first or _CHAPTER_HEADING_LINE.fullmatch(first):
+            lines.pop(0)
+            continue
+        break
+    return "\n".join(lines).strip()
+
+
+def with_chapter_heading(text: str, chapter_number: int, title: str) -> str:
+    """为正文补齐规范首行，并替换模型前一次生成的不同章题写法。"""
+
+    rest = _without_leading_chapter_headings(text)
+    heading = chapter_heading(chapter_number, title)
+    return f"{heading}\n\n{rest}".rstrip()
 
 
 def load_json_object(text: str) -> dict[str, Any]:
@@ -387,12 +477,16 @@ def render_foreshadowing(plan: StoryPlan) -> str:
 
 
 def render_chapter(draft: DraftPayload, chapter_number: int, title: str) -> str:
+    heading = chapter_heading(chapter_number, title)
+    # AI 返回的 opening 也必须带标题；存储层保留该规范首行，展示层由唯一的一级
+    # 标题呈现，避免在 Markdown 与正文中重复两次。
+    opening_source = _without_leading_chapter_headings(draft.opening)
     opening = "\n".join(
-        f"> {line.strip()}" if line.strip() else ">" for line in draft.opening.splitlines()
+        f"> {line.strip()}" if line.strip() else ">" for line in opening_source.splitlines()
     )
     notes = draft.notes
     return (
-        f"# 第{chapter_number}章：{title}\n\n"
+        f"# {heading}\n\n"
         "## 本章概要\n"
         f"- **本章悬念**：{draft.ending_hook}\n\n"
         "---\n\n"

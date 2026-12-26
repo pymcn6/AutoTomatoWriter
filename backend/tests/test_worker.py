@@ -24,6 +24,7 @@ from app.errors import ServiceError
 from app.main import create_app
 from app.models import Book, Chapter, Job, Publication, utcnow
 from app.services.llm import LLMResult, LLMService
+from app.services.novel import chapter_heading
 from app.services.wordcount import WordCountResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -439,8 +440,10 @@ def test_worker_full_flow_plan_approval_writing_and_auto_publish(tmp_path: Path)
         assert detail["fanqie_book_id"] == world.book_ids[0] == "fb-1"
         assert detail["plan_approved"] is True
         chapters = detail["chapters"]
+        expected_titles = ["潮声初起", "旧信重逢", "雨夜来客", "灯火背后", "一封回信"]
         assert [c["status"] for c in chapters] == ["completed"] * 5
-        for c in chapters:
+        for c, title in zip(chapters, expected_titles):
+            heading = chapter_heading(c["chapter_number"], title)
             assert c["word_count"] >= MIN_WORDS and c["word_count_pass"] is True
             assert c["retry_count"] == 1
             assert c["summary"] and "林见夏" in c["summary"]
@@ -450,6 +453,8 @@ def test_worker_full_flow_plan_approval_writing_and_auto_publish(tmp_path: Path)
             assert pub["error_code"] is None and pub["fanqie_item_id"] in world.article_ids
             body = client.get(f"/api/books/{book_id}/chapters/{c['chapter_number']}").json()
             assert "## 正文" in body["content_md"] and len(body["content_md"]) > 1500
+            assert body["content_md"].startswith(f"# {heading}\n\n")
+            assert body["content_md"].count(heading) == 1
 
         # 番茄：只建一本作品、五章各建一次、各提交一次。
         create_book_calls = world.kind_calls("create_book")
@@ -467,20 +472,26 @@ def test_worker_full_flow_plan_approval_writing_and_auto_publish(tmp_path: Path)
         assert len(publish_calls) == 5
         assert len(world.article_ids) == 5
         assert {c[1]["item_id"] for c in publish_calls} == set(world.article_ids)
-        assert [c[1]["title"] for c in publish_calls] == ["潮声初起", "旧信重逢", "雨夜来客", "灯火背后", "一封回信"]
-        for _, call in publish_calls:
+        assert [c[1]["title"] for c in publish_calls] == expected_titles
+        for number, (_, call) in enumerate(publish_calls, start=1):
+            heading = chapter_heading(number, expected_titles[number - 1])
             assert call["book_id"] == "fb-1" and call["volume_id"] == "vol-1" and call["volume_name"] == "第一卷 潮声"
-            assert call["content_html"].startswith("<p>") and "第一声汽笛穿过晨雾" in call["content_html"]
+            assert call["content_html"].startswith(f"<p>{heading}</p><p>")
+            assert call["content_html"].count(heading) == 1
+            assert "第一声汽笛穿过晨雾" in call["content_html"]
             assert "## 正文" not in call["content_html"]
 
         with app.state.session_factory() as db:
             pubs = list(db.scalars(select(Publication).order_by(Publication.id)))
             assert len(pubs) == 5
             assert {p.fanqie_item_id for p in pubs} == set(world.article_ids)
-            for pub in pubs:
+            for number, pub in enumerate(pubs, start=1):
+                heading = chapter_heading(number, expected_titles[number - 1])
                 assert pub.volume_id == "vol-1" and pub.volume_name == "第一卷 潮声"
                 assert pub.status == "published" and pub.attempts == 1
                 assert pub.content_html.startswith("<p>") and "<p>" in pub.content_html
+                assert pub.content_text.lstrip().startswith(f"{heading}\n")
+                assert pub.content_html.startswith(f"<p>{heading}</p>")
                 assert "## 正文" not in pub.content_html
                 assert "\n" not in pub.content_html
 

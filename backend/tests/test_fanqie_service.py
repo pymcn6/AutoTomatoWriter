@@ -596,6 +596,7 @@ def test_content_conversion_escapes_html_and_skips_author_only_sections():
     )
     plain = chapter_markdown_to_plain_text(markdown)
     assert [line for line in plain.splitlines() if line.strip()] == [
+        "第1章 开始",
         "> 引子。",
         "第一段 <危险> & 符号。",
         "第二段。",
@@ -603,6 +604,7 @@ def test_content_conversion_escapes_html_and_skips_author_only_sections():
     assert "不要发布这个。" not in plain and "备注不要发布。" not in plain
     rendered = plain_text_to_html(plain)
     assert rendered == (
+        "<p>第1章 开始</p>"
         "<p>引子。</p>"
         "<p>第一段 &lt;危险&gt; &amp; 符号。</p>"
         "<p>第二段。</p>"

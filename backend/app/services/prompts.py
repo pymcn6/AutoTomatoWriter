@@ -6,6 +6,7 @@ from typing import Any
 
 from ..config import Settings
 from ..models import Book
+from .novel import chapter_heading
 from .writing_rules import CHARACTER_DEPTH_RULES, NATURAL_PROSE_RULES
 
 
@@ -129,7 +130,7 @@ CHAPTER_BATCH_SHAPE = {
 }
 
 CHAPTER_SHAPE = {
-    "opening": "50-150 字左右的章首引子，制造悬念",
+    "opening": "第一行原样写“第X章 标题”（章号中文数字，空格接标题）；下一行起是50-150字左右的章首引子，制造悬念",
     "body": "正文，使用中文段落和对话，段落之间用 \\n\\n 分隔",
     "ending_hook": "一句话或一小段章末钩子，会另外附在正文之后",
     "notes": {
@@ -365,6 +366,7 @@ def writer_messages(
         NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
+    heading = chapter_heading(n, str(chapter_plan.get("title") or ""))
     min_words = int(book.min_words_per_chapter)
     target_words = int(book.target_words_per_chapter)
     instructions = (
@@ -374,6 +376,9 @@ def writer_messages(
         f"尽量写到 {target_words} 字上下，不要卡着 {min_words} 字的底线收尾。字数由独立脚本判定；"
         "在动笔前先给关键冲突、人物反应、环境细节和对话留足篇幅，宁可把已规划的情节写充分，"
         "也不要因提前收束导致不足。不要为凑字数堆叠无意义重复。\n"
+        f"opening 字段的第一行必须原样写“{heading}”，下一行再写引子正文。"
+        "章号必须用中文数字，章号与标题之间空一格；不要写进 body，不要省略、改字或重复标题。"
+        "这是要发布到番茄的章节正文首行，不能只放在文章标题里。\n"
         "章首引子要制造进入本章的悬念，正文要有具体的动作、环境、对话与人物反应，结尾必须留下明确的追读钩子。\n"
         "只输出以下结构的 JSON：\n" + _json(CHAPTER_SHAPE)
     )
@@ -403,12 +408,14 @@ def expand_messages(
         NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
+    heading = chapter_heading(n, str(chapter_plan.get("title") or ""))
     instructions = (
         f"\n\n## 本次任务：定向扩充第 {n} 章\n当前纯正文有效字数约 {current_words}，本书下限 {book.min_words_per_chapter}，"
         f"规划目标约 {book.target_words_per_chapter}。请在保留现有情节、事实和有效文字的前提下扩写，"
         f"使至少 {goal_words} 字，且绝不低于 {book.min_words_per_chapter} 字。\n"
         "优先补足：人物在冲突中的具体反应、动作与感官细节、有潜台词的对话、场景中的阻力、因果衔接。"
         "不要复述大纲，不要增加与后续章节冲突的新事件，不要机械重复句子。\n"
+        f"opening 的第一行必须原样保留“{heading}”，下一行起再写修订后的引子；不要另加或重复标题。\n"
         "返回修订后的完整章节（不是增量片段），只输出以下结构的 JSON：\n" + _json(REVISION_SHAPE)
     )
     context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
@@ -437,10 +444,12 @@ def repair_messages(
         NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
+    heading = chapter_heading(n, str(chapter_plan.get("title") or ""))
     instructions = (
         f"\n\n## 本次任务：修正第 {n} 章\n独立质量检查未通过，问题如下：\n{feedback}\n"
         "只修正这些问题，尽量保留原有情节与有效文字。若涉及字数不足，必须保留原有正文并作定向扩充。"
         "不要增加超出当前章节规划的重大事件，不要改变已确定的人物动机。\n"
+        f"opening 的第一行必须原样保留“{heading}”，下一行起再写修订后的引子；不要另加或重复标题。\n"
         "返回修订后的完整章节，只输出以下结构的 JSON：\n" + _json(REVISION_SHAPE)
     )
     context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
@@ -463,6 +472,7 @@ def polish_messages(
     """定稿前的保真编辑：不负责加剧情或凑字数，只消除确实存在的模板化表达。"""
 
     n = int(chapter_plan["chapterNumber"])
+    heading = chapter_heading(n, str(chapter_plan.get("title") or ""))
     instructions = (
         f"\n\n## 本次任务：第 {n} 章自然叙事审校（定稿编辑，不是扩写或重写）\n"
         "先读懂本章要办的事、在场人物各自想要什么/怕什么，再按表达、场景、局部因果三层检查。"
@@ -479,6 +489,7 @@ def polish_messages(
         "1. 保留全部已发生事件、事实、数字、时间顺序、否定与因果；不新增事件、角色、设定、线索、回忆或结局，不改章末状态与钩子。\n"
         "2. 保持视角人物的知识边界和叙述人称，不突然全知、不替人物解释其没意识到的真相；不改称呼、关系、人物动机。\n"
         "3. 保留三个部分的全部有效信息与字段结构，notes 中已登记的伏笔、预告、新词不得丢失；不得用概括句替换完整场景。\n"
+        f"3.1 opening 的第一行必须原样保留“{heading}”，下一行起再写引子；不改章号、标题或空格，也不要重复。\n"
         "4. 可以删去重复解释、空泛升华、元话语、机械排比和同义堆叠，但不能把字数压到最低要求以下，"
         "也不得靠新增无意义细节补长度。若没有足够把握既提质又保真，直接原样返回。\n"
         "5. 优先处理：已成段、反复出现、最影响自然度或人物可信度的问题，而不是孤立的标点、单个词或有意排比。"

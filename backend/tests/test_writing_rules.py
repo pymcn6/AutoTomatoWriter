@@ -11,7 +11,13 @@ import pytest
 
 from app.errors import ServiceError
 from app.services.mock_llm import mock_content
-from app.services.novel import StoryBlueprint, StoryCharacter, StoryPlan, render_characters
+from app.services.novel import (
+    StoryBlueprint,
+    StoryCharacter,
+    StoryPlan,
+    chapter_heading,
+    render_characters,
+)
 from app.services.planner import _validate_blueprint
 from app.services.prompts import (
     expand_messages,
@@ -102,11 +108,15 @@ def test_draft_and_revision_prompts_carry_character_and_natural_prose_rules() ->
     draft = json.loads(mock_content("draft", {"chapter_number": 1}))
     common = (_book(), plan, chapter, [], "")
     writer_prompt = _text(writer_messages(*common, SETTINGS))
+    expected_heading = chapter_heading(1, chapter["title"])
     for label in ("人物驱动规则", "自然叙事与修订规则", "性格藏在选择里", "对白要做事，潜台词要有条件"):
         assert label in writer_prompt
     assert "请以约 1500 字为写作目标" in writer_prompt
     assert "不要卡着 1200 字的底线收尾" in writer_prompt
     assert "若只达到下限但情节已经很完整" not in writer_prompt
+    assert f"“{expected_heading}”" in writer_prompt
+    assert "opening 字段的第一行必须原样写" in writer_prompt
+    assert "空格接标题" in writer_prompt
     for key in ('"fear":', '"habit":', '"voice":', '"boundary":'):
         assert key in writer_prompt
 
@@ -115,6 +125,7 @@ def test_draft_and_revision_prompts_carry_character_and_natural_prose_rules() ->
     polish_prompt = _text(polish_messages(*common, draft, SETTINGS))
     for prompt in (expand_prompt, repair_prompt, polish_prompt):
         assert "自然叙事与修订规则" in prompt
+        assert f"“{expected_heading}”" in prompt
     for layer in ("表达层", "场景层", "局部因果层"):
         assert layer in polish_prompt
     assert "不新增事件" in polish_prompt and "不得用概括句替换完整场景" in polish_prompt
