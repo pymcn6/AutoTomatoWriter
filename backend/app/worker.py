@@ -42,7 +42,6 @@ from .services.novel import (
     ChapterSummary,
     DraftPayload,
     DraftRevision,
-    StoryPlan,
     book_title_for_platform,
     chapter_relative_path,
     chapter_title_for_platform,
@@ -50,13 +49,12 @@ from .services.novel import (
     parse_model,
     render_chapter,
     summary_to_row,
-    validate_story_plan,
     write_json_atomic,
 )
+from .services.planner import generate_story_plan
 from .services.prompts import (
     calendar_messages,
     expand_messages,
-    planning_messages,
     repair_messages,
     summary_messages,
     writer_messages,
@@ -610,6 +608,8 @@ class JobWorker:
         *,
         mock_kind: str,
         mock_context: dict[str, Any] | None = None,
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResult | None:
         """按角色路由顺序尝试模型；日历角色无可用模型时返回 None，其余缺失回退或报错。"""
         with self.session_factory() as db:
@@ -633,6 +633,8 @@ class JobWorker:
                     messages,
                     mock_kind=mock_kind,
                     mock_context=mock_context,
+                    thinking=thinking,
+                    reasoning_effort=reasoning_effort,
                 )
             except ServiceError as exc:
                 last_error = exc
@@ -834,35 +836,36 @@ class JobWorker:
                 needs_attention=True,
             )
 
-        messages = planning_messages(book_snapshot, self.settings)
-        plan: StoryPlan | None = None
-        last_error: ServiceError | None = None
-        for attempt in range(2):
+        async def complete(
+            messages: list[dict[str, str]], context: dict[str, Any]
+        ) -> LLMResult:
+            phase = context.get("phase")
             result = await self._llm(
                 "planner",
                 messages,
                 mock_kind="plan",
-                mock_context={
-                    "total_chapters": book_snapshot.total_chapters,
-                    "title": book_snapshot.title,
-                },
+                mock_context=context,
+                # 蓝图用低强度思考保留全局设计；分章提纲关闭思考以降低延迟。
+                thinking=False if phase == "chapters" else None,
+                reasoning_effort="low" if phase == "blueprint" else None,
             )
             if result is None:
                 raise ServiceError("MODEL_NOT_CONFIGURED", "尚未配置规划模型。")
-            try:
-                parsed = parse_model(StoryPlan, result.text, context="全书规划")
-                plan = validate_story_plan(cast(StoryPlan, parsed), book_snapshot.total_chapters)
-                break
-            except ServiceError as exc:
-                last_error = exc
-                self._log_event(
-                    job_id,
-                    "plan",
-                    f"规划结果不符合要求，正在重试（第 {attempt + 1} 次）：{exc.message}",
-                    level="warning",
-                )
-        if plan is None:
-            raise last_error or ServiceError("PLAN_INVALID", "规划结果无效，未保存该规划。")
+            return result
+
+        def plan_event(level: str, message: str) -> None:
+            self._log_event(job_id, "plan", message, level=level)
+
+        def plan_progress(done: int, total: int) -> None:
+            self._update_job(job_id, current_stage=f"规划全书（已完成 {done}/{total} 章）")
+
+        plan = await generate_story_plan(
+            book_snapshot,
+            self.settings,
+            complete=complete,
+            on_event=plan_event,
+            on_progress=plan_progress,
+        )
 
         with self.session_factory() as db:
             begin_write(db)

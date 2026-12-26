@@ -49,6 +49,34 @@ class StoryPlan(BaseModel):
     chapters: list[PlotChapter] = Field(min_length=1)
 
 
+class StoryArc(BaseModel):
+    """全书的一个连续剧情阶段；每段对应一次分章规划请求。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    title: str = Field(min_length=2, max_length=80)
+    summary: str = Field(min_length=10, max_length=1200)
+    key_events: list[str] = Field(min_length=2, max_length=8)
+    ending_state: str = Field(min_length=2, max_length=600)
+
+
+class StoryBlueprint(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    main_suspense: str = Field(min_length=2, max_length=1500)
+    world_rules: str = Field(min_length=2, max_length=2500)
+    style_guide: str = Field(min_length=2, max_length=2500)
+    characters: list[StoryCharacter] = Field(min_length=1, max_length=12)
+    foreshadowing_overview: str = Field(min_length=2, max_length=2500)
+    story_arcs: list[StoryArc] = Field(min_length=1, max_length=60)
+
+
+class ChapterBatch(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    chapters: list[PlotChapter] = Field(min_length=1)
+
+
 class ChapterNotes(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 
@@ -121,22 +149,80 @@ def load_json_object(text: str) -> dict[str, Any]:
     """Parses a JSON object from plain text or a single fenced block."""
 
     raw = text.strip().lstrip("\ufeff")
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
-        raw = re.sub(r"\s*```$", "", raw)
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        start, end = raw.find("{"), raw.rfind("}")
-        if start < 0 or end <= start:
-            raise ServiceError("LLM_INVALID_JSON", "模型没有返回 JSON 对象。")
-        try:
-            value = json.loads(raw[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise ServiceError("LLM_INVALID_JSON", "模型返回的 JSON 无法解析。") from exc
-    if not isinstance(value, dict):
+    if not raw:
+        raise ServiceError("LLM_INVALID_JSON", "模型返回了空内容。")
+    candidates = [raw]
+    for fenced in re.finditer(r"```(?:json)?\s*(.*?)```", raw, flags=re.IGNORECASE | re.DOTALL):
+        candidates.append(fenced.group(1).strip())
+    value: Any = None
+    saw_object = False
+    for candidate in candidates:
+        for cleaned in (candidate, _strip_trailing_commas(candidate)):
+            try:
+                value = json.loads(cleaned)
+            except json.JSONDecodeError:
+                # 即使前后有说明文字，也从首个完整对象解码，避免把结尾的说明一并当 JSON。
+                start = cleaned.find("{")
+                if start < 0:
+                    continue
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(cleaned, start)
+                except json.JSONDecodeError:
+                    continue
+            if isinstance(value, dict):
+                saw_object = True
+                break
+            # 有些兼容网关会把 JSON 再编码成字符串。
+            if isinstance(value, str):
+                try:
+                    nested = json.loads(value)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(nested, dict):
+                    value = nested
+                    saw_object = True
+                    break
+        if saw_object:
+            break
+    if saw_object and isinstance(value, dict):
+        return value
+    if value is not None and not isinstance(value, (dict, str)):
         raise ServiceError("LLM_INVALID_JSON", "模型返回的 JSON 顶层必须是对象。")
-    return value
+    raise ServiceError("LLM_INVALID_JSON", "模型没有返回可解析的 JSON 对象。")
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """去掉字符串之外紧随 } 或 ] 的多余逗号，其余内容保持原样。"""
+
+    pieces: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            pieces.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+            pieces.append(char)
+        elif char == ",":
+            ahead = index + 1
+            while ahead < len(text) and text[ahead] in " \t\r\n":
+                ahead += 1
+            if ahead < len(text) and text[ahead] in "}]":
+                index += 1
+                continue
+            pieces.append(char)
+        else:
+            pieces.append(char)
+        index += 1
+    return "".join(pieces)
 
 
 def parse_model(model: type[BaseModel], text: str, *, context: str) -> BaseModel:

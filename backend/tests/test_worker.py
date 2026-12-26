@@ -189,6 +189,8 @@ class GatedLLM(LLMService):
         mock_context: dict[str, Any] | None = None,
         max_tokens: int | None = None,
         json_mode: bool = True,
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResult:
         self.kinds.append(mock_kind)
         if self._gate_kind == mock_kind:
@@ -202,6 +204,8 @@ class GatedLLM(LLMService):
             mock_context=mock_context,
             max_tokens=max_tokens,
             json_mode=json_mode,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -798,7 +802,8 @@ def test_pause_resume_checkpoints_skip_completed_chapters(tmp_path: Path) -> Non
         assert llm.kinds.count("summary") == 5
         assert llm.kinds.count("expand") == 0
         assert llm.kinds.count("repair") == 0
-        assert llm.kinds.count("plan") == 1
+        # 一次轻量蓝图 + 一次分章批次（共 5 章，只需一个批次）。
+        assert llm.kinds.count("plan") == 2
         assert client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"] == chapter1_content
         assert world.calls == []
         events = client.get(f"/api/jobs/{job_id}").json()["events"]
@@ -899,8 +904,8 @@ def test_word_count_retry_exhaustion_fails_with_clear_reason(tmp_path: Path) -> 
         assert ch["retry_count"] == 3
         assert ch["last_error"] and "最低" in ch["last_error"]
         assert ch["summary"] is None and ch["publication"] is None and detail["fanqie_book_id"] is None
-        # 1 次规划、1 次日历、1 次初稿 + 3 次修订（第 1 次扩写、后 2 次修复），之后不再调用。
-        assert kinds == ["plan", "calendar", "draft", "expand", "repair", "repair"], kinds
+        # 蓝图 + 分章各 1 次、1 次日历、1 次初稿 + 3 次修订（第 1 次扩写、后 2 次修复），之后不再调用。
+        assert kinds == ["plan", "plan", "calendar", "draft", "expand", "repair", "repair"], kinds
         assert world.calls == []
         assert detail["plan"]["calendar"] is not None
 

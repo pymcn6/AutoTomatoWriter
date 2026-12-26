@@ -26,6 +26,7 @@ class LLMResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str | None = None
+    reasoning_tokens: int = 0
 
 
 def resolve_models_for_role(session: Session, role: str) -> list[LLMModel]:
@@ -160,8 +161,10 @@ class LLMService:
         mock_context: dict[str, Any] | None = None,
         max_tokens: int | None = None,
         json_mode: bool = True,
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResult:
-        """调用指定模型；不访问数据库，调用方按需传入已加载的模型对象。"""
+        """调用指定模型；DeepSeek 的思考开关/强度仅在该供应商下附加。"""
         if model.provider == "mock":
             return LLMResult(
                 text=mock_content(mock_kind, mock_context),
@@ -197,6 +200,11 @@ class LLMService:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if model.provider == "deepseek":
+            if thinking is not None:
+                payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -237,6 +245,11 @@ class LLMService:
                             raise ServiceError("LLM_BAD_RESPONSE", "模型接口响应格式异常。")
                         text, finish_reason = _response_text(data)
                         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                        details = (
+                            usage.get("completion_tokens_details")
+                            if isinstance(usage.get("completion_tokens_details"), dict)
+                            else {}
+                        )
                         return LLMResult(
                             text=text,
                             model_id=model.id,
@@ -245,6 +258,7 @@ class LLMService:
                             prompt_tokens=int(usage.get("prompt_tokens") or 0),
                             completion_tokens=int(usage.get("completion_tokens") or 0),
                             finish_reason=finish_reason,
+                            reasoning_tokens=int(details.get("reasoning_tokens") or 0),
                         )
                     detail = _error_message(response)
                     if code in {401, 403}:
@@ -300,6 +314,12 @@ class LLMService:
             payload["max_completion_tokens"] = payload.pop("max_tokens", None)
             if payload["max_completion_tokens"] is None:
                 payload.pop("max_completion_tokens", None)
+            changed = True
+        if "thinking" in detail and "thinking" in payload:
+            payload.pop("thinking", None)
+            changed = True
+        if "reasoning_effort" in detail and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort", None)
             changed = True
         if changed:
             return await client.post(url, headers=headers, json=payload)

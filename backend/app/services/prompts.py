@@ -89,6 +89,37 @@ PLAN_SHAPE = {
     ],
 }
 
+BLUEPRINT_SHAPE = {
+    "main_suspense": "贯穿全书的主悬念（1-3 句）",
+    "world_rules": "世界运行规则、时空背景、限制与代价（具体可执行）",
+    "style_guide": "可执行的文风基准：视角、句式、节奏、对话比例、禁区",
+    "characters": PLAN_SHAPE["characters"],
+    "foreshadowing_overview": "计划埋设与回收的伏笔",
+    "story_arcs": [
+        {
+            "title": "本剧情阶段的标题，2-24 字",
+            "summary": "本阶段主线的推进、冲突升级与关键转折，80-180 字",
+            "key_events": ["本阶段不可省略的里程碑事件，3-5 项，每项一句"],
+            "ending_state": "本阶段结束时的人物关系、信息差、处境和未决悬念，30-80 字",
+        }
+    ],
+}
+
+CHAPTER_BATCH_SHAPE = {
+    "chapters": [
+        {
+            "chapterNumber": "目标范围内连续且唯一的整数章节号",
+            "title": "2-24 字的章标题，不要带第N章前缀",
+            "core_event": "只写本章发生的事，35-70 字",
+            "emotional_arc": "本章情绪如何变化，10-25 字，不能只写一个词",
+            "chapter_goal": "本章要完成的剧情或人物目标，15-40 字",
+            "reader_expectation": "读者读完本章想继续看什么，15-40 字",
+            "suspense_hook": "章末的具体钩子，15-40 字",
+            "ending_state": "结尾时人物关系、信息差或处境的变化，15-40 字",
+        }
+    ]
+}
+
 CHAPTER_SHAPE = {
     "opening": "50-150 字左右的章首引子，制造悬念",
     "body": "正文，使用中文段落和对话，段落之间用 \\n\\n 分隔",
@@ -133,6 +164,116 @@ def planning_messages(book: Book, settings: Settings) -> list[dict[str, str]]:
         {"role": "system", "content": _system(docs) + instructions},
         {"role": "user", "content": user},
     ]
+
+
+def _planning_docs(settings: Settings) -> list[str]:
+    return [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/flows/phase2-planning.md"),
+        doc(settings, "references/guides/outline-template.md"),
+        doc(settings, "references/guides/character-template.md"),
+        doc(settings, "references/guides/title-guide.md"),
+    ]
+
+
+def blueprint_messages(
+    book: Book, settings: Settings, segments: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """第一步：只生成全局设定和逐段剧情蓝图，不要求一次输出数百章。"""
+
+    instructions = (
+        "\n\n## 本次任务：全书蓝图（第一步）\n"
+        "用户已经完成书籍配置，请直接生成全书设定与剧情阶段蓝图。不要重新提问，不要要求确认，不要调用工具。\n"
+        f"必须返回恰好 {len(segments)} 个 story_arcs，与用户给出的章节分段逐项一一对应；不得增删、合并或调整顺序。"
+        "各阶段连起来必须覆盖完整起承转合，前后因果衔接，最后一阶段必须完成签约模式要求。"
+        "这一步只输出蓝图，不要输出 chapters。\n"
+        "为后续分章保持一致：人物动机、世界规则与关键伏笔必须明确，阶段里程碑不能互相重复。\n"
+        "请只输出以下结构的 JSON（示例文字必须换成你的创作）：\n"
+        + _json(BLUEPRINT_SHAPE)
+    )
+    user = (
+        "书籍设置：\n"
+        + _json(book_brief(book))
+        + "\n\n全书章节分段（story_arcs 的次序和数量必须与此完全一致）：\n"
+        + _json(segments)
+        + "\n\n写作计划要求：章节大纲覆盖完整起承转合；最后一阶段必须对应签约模式的要求。"
+    )
+    return [
+        {"role": "system", "content": _system(_planning_docs(settings)) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def chapter_batch_messages(
+    book: Book,
+    settings: Settings,
+    blueprint: dict[str, Any],
+    segments: list[dict[str, Any]],
+    range_index: int,
+    *,
+    target_override: dict[str, Any] | None = None,
+    feedback: str = "",
+) -> list[dict[str, str]]:
+    """第二步：固定只展开一个连续章节区间，失败时也只需重做本批。"""
+
+    target = target_override or segments[range_index]
+    instructions = (
+        "\n\n## 本次任务：分批生成分章规划（第二步）\n"
+        "全书设定和阶段蓝图已经确定。现在只生成本次目标范围内的分章规划，不要重写蓝图，不要输出目标范围之外的章节。\n"
+        f"必须返回 chapters 数组，恰好 {target['chapter_count']} 项，chapterNumber 从 "
+        f"{target['chapter_start']} 连续到 {target['chapter_end']}，不得跳号、重复或越界。\n"
+        "每一章只承担自己的推进，不把同一事件拆成多章；开头承接上一阶段结束状态，结尾为下一阶段留下合理入口。"
+        "标题与各梗概必须具体，不能空泛重复。\n"
+        "这是分章提纲不是正文，请控制延迟与冗余：每章全部字段合计约 120-220 个汉字；"
+        "core_event 35-70 字，emotional_arc 10-25 字，其余字段各 15-40 字。"
+        "所有字符串必须非空且至少 2 个字符；emotional_arc 必须写出情绪变化，不能只填一个词。"
+        "章标题 2-24 字，不带“第N章”前缀。\n"
+        "请只输出以下结构的 JSON：\n"
+        + _json(CHAPTER_BATCH_SHAPE)
+    )
+    arcs = blueprint.get("story_arcs", [])
+    previous_stage = (
+        {
+            "title": segments[range_index - 1].get("title", ""),
+            "ending_state": arcs[range_index - 1].get("ending_state", ""),
+        }
+        if range_index > 0
+        else None
+    )
+    next_stage = (
+        {
+            "title": segments[range_index + 1].get("title", ""),
+            "summary": arcs[range_index + 1].get("summary", ""),
+        }
+        if range_index + 1 < len(segments)
+        else None
+    )
+    user = (
+        "书籍设置：\n"
+        + _json(book_brief(book))
+        + "\n\n已确定的全书蓝图：\n"
+        + _json(blueprint)
+        + "\n\n本次目标范围：\n"
+        + _json(target)
+        + "\n\n相邻阶段参考（只用于衔接，不要提前写它们的内容）：\n"
+        + _json({"previous": previous_stage, "next": next_stage})
+    )
+    messages = [
+        {"role": "system", "content": _system(_planning_docs(settings)) + instructions},
+        {"role": "user", "content": user},
+    ]
+    if feedback:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "上一轮输出未通过程序校验："
+                    + feedback[:700]
+                    + "。请修正上述问题，重新输出本范围的完整 JSON 对象；不要解释，不要输出 Markdown。"
+                ),
+            }
+        )
+    return messages
 
 
 def _previous_block(previous_summaries: list[dict[str, Any]]) -> str:
@@ -334,4 +475,3 @@ def calendar_messages(
         f"基调：{book.tone}\n核心钩子：{book.core_hook}\n总章数：{book.total_chapters}\n前 20 章标题：{'、'.join(str(t) for t in titles)}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-

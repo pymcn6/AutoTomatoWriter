@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -157,6 +158,71 @@ def _recording_transport(calls: list[httpx.Request]) -> httpx.MockTransport:
         )
 
     return httpx.MockTransport(handler)
+
+
+def test_deepseek_planning_options_and_reasoning_usage_are_recorded(settings: Settings) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "{\"ok\": true}"}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 7},
+                },
+            },
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _runtime_model(
+        settings,
+        provider="deepseek",
+        base_url="https://api.deepseek.com/v1",
+    )
+    result = asyncio.run(
+        service.complete_with_model(
+            model,
+            MESSAGES,
+            thinking=False,
+            reasoning_effort="low",
+        )
+    )
+    payload = json.loads(requests[0].content)
+    assert payload["thinking"] == {"type": "disabled"}
+    assert payload["reasoning_effort"] == "low"
+    assert result.finish_reason == "stop"
+    assert result.reasoning_tokens == 7
+
+
+def test_deepseek_planning_option_compatibility_falls_back_when_gateway_rejects_it(
+    settings: Settings,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(400, json={"error": {"message": "Unsupported parameter: thinking"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "{\"ok\": true}"}, "finish_reason": "stop"}]},
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _runtime_model(
+        settings,
+        provider="deepseek",
+        base_url="https://api.deepseek.com/v1",
+    )
+    result = asyncio.run(service.complete_with_model(model, MESSAGES, thinking=False))
+    assert result.text == '{"ok": true}'
+    assert len(requests) == 2
+    assert "thinking" in json.loads(requests[0].content)
+    assert "thinking" not in json.loads(requests[1].content)
 
 
 # --------------------------------------------------------------------------- #

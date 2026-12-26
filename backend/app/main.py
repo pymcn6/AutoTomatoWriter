@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import __version__
 from .bootstrap import bootstrap_admin
 from .config import Settings, get_settings
 from .db import init_db, make_engine, make_session_factory
@@ -324,7 +325,7 @@ def create_app(
 
     app = FastAPI(
         title="AutoTomatoWriter",
-        version="1.0.0",
+        version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

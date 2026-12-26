@@ -81,9 +81,9 @@ def _mock_body(chapter_number: int, sentences: int = 32) -> str:
     return f"这是第{chapter_number}章的演示正文。" + "".join(parts)
 
 
-def _mock_plan(total: int, title: str) -> dict[str, Any]:
+def _mock_chapters(start: int, end: int) -> list[dict[str, Any]]:
     chapters = []
-    for number in range(1, total + 1):
+    for number in range(start, end + 1):
         base = _TITLES[(number - 1) % len(_TITLES)]
         current_title = base if number <= len(_TITLES) else f"{base}{number}"
         chapters.append(
@@ -98,6 +98,10 @@ def _mock_plan(total: int, title: str) -> dict[str, Any]:
                 "ending_state": "两人拿到了线索，也意识到彼此仍有秘密。",
             }
         )
+    return chapters
+
+
+def _mock_plan(total: int, title: str) -> dict[str, Any]:
     return {
         "main_suspense": "三年前失踪的船主究竟留下了什么，为什么旧信会在此时寄到林见夏手里？",
         "world_rules": "故事发生在一座靠海的小城。旧港口正在改建，许多旧账随潮水被掩埋，但活下来的人仍守着各自的承诺。",
@@ -127,14 +131,33 @@ def _mock_plan(total: int, title: str) -> dict[str, Any]:
             },
         ],
         "foreshadowing_overview": "旧信没有署名；仓库墙上的日期指向明天；刻着数字的铜扣可能来自同一个失踪者。",
-        "chapters": chapters,
+        "chapters": _mock_chapters(1, total),
     }
 
 
 def mock_content(kind: str, context: dict[str, Any] | None = None) -> str:
     ctx = context or {}
     if kind == "plan":
-        return json.dumps(_mock_plan(int(ctx.get("total_chapters", 1)), str(ctx.get("title", ""))), ensure_ascii=False)
+        total = int(ctx.get("total_chapters", 1))
+        phase = ctx.get("phase")
+        if phase == "chapters":
+            start = int(ctx.get("chapter_start", 1))
+            end = int(ctx.get("chapter_end", start))
+            return json.dumps({"chapters": _mock_chapters(start, end)}, ensure_ascii=False)
+        plan = _mock_plan(total, str(ctx.get("title", "")))
+        if phase == "blueprint":
+            plan.pop("chapters", None)
+            count = max(1, int(ctx.get("range_count", 1)))
+            plan["story_arcs"] = [
+                {
+                    "title": f"潮声阶段{index + 1}",
+                    "summary": "林见夏与周行舟围绕旧信继续追查，线索增加但也让彼此的秘密浮出水面。",
+                    "key_events": ["找到与旧信同源的新证据", "同行者之间出现信任裂痕或修复"],
+                    "ending_state": "线索指向下一处旧码头，但关键证人仍藏在暗处。",
+                }
+                for index in range(count)
+            ]
+        return json.dumps(plan, ensure_ascii=False)
     if kind == "draft":
         number = int(ctx.get("chapter_number", 1))
         return json.dumps(
@@ -194,4 +217,3 @@ def mock_content(kind: str, context: dict[str, Any] | None = None) -> str:
             ensure_ascii=False,
         )
     return json.dumps({"message": "无可用演示数据"}, ensure_ascii=False)
-
