@@ -55,6 +55,7 @@ from .services.planner import generate_story_plan
 from .services.prompts import (
     calendar_messages,
     expand_messages,
+    polish_messages,
     repair_messages,
     summary_messages,
     writer_messages,
@@ -1397,6 +1398,19 @@ class JobWorker:
                 chapter_number=number,
             )
 
+        polished_wc = await self._polish_chapter(
+            job_id,
+            number,
+            book_snapshot,
+            plan,
+            chapter_plan,
+            previous,
+            foreshadow,
+            path,
+        )
+        if polished_wc is not None:
+            wc = polished_wc
+
         with self.session_factory() as db:
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
@@ -1441,6 +1455,159 @@ class JobWorker:
             )
             db.commit()
         return None
+
+    async def _polish_chapter(
+        self,
+        job_id: int,
+        number: int,
+        book_snapshot: Book,
+        story_plan: dict[str, Any],
+        chapter_plan: dict[str, Any],
+        previous: list[dict[str, Any]],
+        foreshadow: str,
+        current_path: Path,
+    ) -> WordCountResult | None:
+        """定稿前做一次可降级的保真编辑，仅接受仍满足字数下限的候选稿。
+
+        这一步是可选增益，不参与重试计数，也不把字数不足、模型输出格式错误或
+        模型调用失败升级为整章失败：任何未通过验证的候选都直接丢弃，保留已经
+        通过字数检查的原稿。只有通过校验的候选才会写入数据库与章节文件。
+        """
+
+        with self.session_factory() as db:
+            chapter = self._get_chapter(db, book_snapshot.id, number)
+            if chapter is None:
+                raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+            current_draft = dict(chapter.draft_json or {})
+            chapter_title = chapter.title
+        if not current_draft:
+            return None
+        min_words = int(book_snapshot.min_words_per_chapter)
+        self._update_job(job_id, current_stage=f"自然叙事审校第{number}章")
+        self._log_event(
+            job_id,
+            "polish",
+            f"第{number}章已通过字数检查，开始定稿前的自然叙事审校（仅编辑表达，不改剧情）。",
+            chapter_number=number,
+        )
+        messages = polish_messages(
+            book_snapshot,
+            story_plan,
+            chapter_plan,
+            previous,
+            foreshadow,
+            current_draft,
+            self.settings,
+        )
+        # 审校只获准编辑正文呈现。备注字段带默认空字符串，模型漏返回或改写
+        # 内容仍能通过结构校验；这里以原文备注为准，绝不随候选覆盖。
+        original_notes = ChapterNotes.model_validate(current_draft.get("notes") or {})
+        polished: DraftRevision | None = None
+        last_error = ""
+        for _attempt in range(2):
+            try:
+                result = await self._llm(
+                    "repair",
+                    messages,
+                    mock_kind="polish",
+                    mock_context={"chapter_number": number, "minimum_words": min_words},
+                )
+            except ServiceError as exc:
+                last_error = str(exc.message).replace("\n", " ")[:300]
+                break
+            if result is None:
+                last_error = "没有可用的审校模型"
+                break
+            try:
+                parsed_polished = cast(
+                    DraftRevision,
+                    parse_model(DraftRevision, result.text, context=f"第{number}章自然叙事审校稿"),
+                )
+                polished = parsed_polished.model_copy(update={"notes": original_notes})
+                break
+            except ServiceError as exc:
+                last_error = str(exc.message).replace("\n", " ")[:300]
+        if polished is None:
+            self._log_event(
+                job_id,
+                "polish",
+                f"第{number}章自然叙事审校未应用，保留原稿：{last_error or '审校稿无效'}。",
+                level="warning",
+                chapter_number=number,
+            )
+            return None
+
+        candidate_markdown = render_chapter(polished, number, chapter_title)
+        with self.session_factory() as db:
+            chapter = self._get_chapter(db, book_snapshot.id, number)
+            original_markdown = chapter.content_md if chapter is not None else ""
+        if candidate_markdown.strip() == (original_markdown or "").strip():
+            self._log_event(
+                job_id,
+                "polish",
+                f"第{number}章自然叙事审校完成，保留原稿。",
+                chapter_number=number,
+            )
+            return None
+
+        candidate_path = current_path.with_name(f".{current_path.stem}.polish.tmp.md")
+        try:
+            candidate_path.write_text(candidate_markdown, encoding="utf-8")
+            candidate_wc = await self.wordcount.count(candidate_path, min_words)
+        except (OSError, ServiceError) as exc:
+            detail = exc.message if isinstance(exc, ServiceError) else str(exc)
+            self._log_event(
+                job_id,
+                "polish",
+                f"第{number}章自然叙事审校未应用，保留原稿：审校稿字数校验失败（{detail[:240]}）。",
+                level="warning",
+                chapter_number=number,
+            )
+            return None
+        finally:
+            candidate_path.unlink(missing_ok=True)
+        if not candidate_wc.passed:
+            self._log_event(
+                job_id,
+                "polish",
+                f"第{number}章自然叙事审校未应用，保留原稿：审校稿有效字数 {candidate_wc.word_count} 字，"
+                f"低于最低要求 {min_words} 字。",
+                level="warning",
+                chapter_number=number,
+            )
+            return None
+
+        with self.session_factory() as db:
+            job = db.get(Job, job_id)
+            book = db.get(Book, book_snapshot.id)
+            chapter = self._get_chapter(db, book_snapshot.id, number)
+            if job is None or book is None or chapter is None:
+                raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+            if job.status != "running":
+                return None
+            if (
+                not book.plan_approved
+                or not plan_is_current(book)
+                or not chapter_in_current_plan(book, number)
+            ):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    "审校期间规划已失效，本次审校稿未保存。",
+                    needs_attention=True,
+                )
+            self.workspace.write_chapter(book, chapter, candidate_markdown)
+            chapter.content_md = candidate_markdown
+            chapter.draft_json = polished.model_dump(exclude={"change_note"})
+            chapter.word_count_pass = False
+            db.commit()
+        self._store_word_count(book_snapshot.id, number, candidate_wc)
+        self._log_event(
+            job_id,
+            "polish",
+            f"第{number}章自然叙事审校完成，已应用保真修订，有效字数 {candidate_wc.word_count} 字。",
+            chapter_number=number,
+        )
+        return candidate_wc
 
     def _save_chapter_draft(
         self,

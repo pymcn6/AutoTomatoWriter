@@ -1335,7 +1335,7 @@ class StubFanqie:
         self.calls.append(("labels", gender))
         if self.list_error is not None:
             raise self.list_error
-        return [{"id": 7, "name": "脑洞"}]
+        return [{"id": 7, "name": "脑洞", "group_id": "g1", "group_name": "脑洞", "max_count": "3", "required": False}]
 
     async def list_books(self, *, fallback: bool = False) -> list[dict[str, Any]]:
         self.calls.append(("books", fallback))
@@ -1463,7 +1463,9 @@ def test_fanqie_account_status_credentials_probe_and_queries(
 
     labels = client.get("/api/fanqie/labels?gender=male")
     assert labels.status_code == 200
-    assert labels.json() == [{"id": "7", "name": "脑洞"}]
+    assert labels.json() == [
+        {"id": "7", "name": "脑洞", "group_id": "g1", "group_name": "脑洞", "max_count": 3, "required": False}
+    ]
     assert stub.calls[-1] == ("labels", "1")
 
     books = client.get("/api/fanqie/books")

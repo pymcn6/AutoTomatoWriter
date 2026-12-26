@@ -6,6 +6,7 @@ from typing import Any
 
 from ..config import Settings
 from ..models import Book
+from .writing_rules import CHARACTER_DEPTH_RULES, NATURAL_PROSE_RULES
 
 
 @lru_cache(maxsize=64)
@@ -52,7 +53,8 @@ def _system(docs: list[str]) -> str:
         "你是 AutoTomatoWriter 的中文长篇小说写作代理。以下内置的是上游 chinese-novelist-skill 的写作规则，"
         "必须遵守。现在由网站自动执行流程：用户不会在对话中出现，不要提问、不要等待确认、不要输出 TODO。\n"
         "输出必须是可被程序解析的单个 JSON 对象，禁止 Markdown 代码块、前后说明或注释。\n"
-        "文字自然、具体、克制；不要堆砌形容词和空泛总结，不要出现 AI 痕迹。\n\n"
+        "文字自然、具体、克制；不要堆砌形容词和空泛总结。下面的方法用于提高叙事质量，"
+        "不是禁词表，也不作任何“AI 检测”承诺。\n\n"
         + "\n\n".join(docs)
     )
 
@@ -60,15 +62,21 @@ def _system(docs: list[str]) -> str:
 PLAN_SHAPE = {
     "main_suspense": "贯穿全书的主悬念（1-3 句）",
     "world_rules": "世界运行规则、时空背景、限制与代价（具体可执行）",
-    "style_guide": "可执行的文风基准：视角、句式、节奏、对话比例、禁区",
+    "style_guide": "可执行的文风基准：视角、人物声纹区分、句式和节奏变化、对话作用、具体场景约束；避免机械排比与空泛升华",
     "characters": [
         {
             "name": "姓名",
             "role": "主角/搭档/对手等",
             "identity": "身份",
             "appearance": "可说清的特征",
-            "personality": "性格与行为习惯",
-            "motivation": "想要什么",
+            "personality": "性格与行为习惯，不用单一标签概括",
+            "contradiction": "内在矛盾：外在想要与内心恐惧/真实需要如何拉扯（必须具体）",
+            "flaw": "会付代价的缺陷或错误信念：它如何妨碍目标或伤害关系",
+            "habit": "压力下才出现的可观察习惯或重复错误；它如何暴露缺陷、让人付出代价",
+            "voice": "声纹：面对不同身份关系/压力时的句长、用词、称呼、会回避的话题、狠话与软话",
+            "boundary": "底线与可能越界的条件：什么绝不会做，什么压力会让他破例",
+            "motivation": "眼下最想得到或保住的具体目标，不写抽象愿望",
+            "fear": "最怕失去/暴露什么；这会让他回避、撒谎或先发制人地做什么",
             "arc": "人物弧光",
             "relationships": "与主要人物的关系",
             "notes": "备注，可为空字符串",
@@ -92,7 +100,7 @@ PLAN_SHAPE = {
 BLUEPRINT_SHAPE = {
     "main_suspense": "贯穿全书的主悬念（1-3 句）",
     "world_rules": "世界运行规则、时空背景、限制与代价（具体可执行）",
-    "style_guide": "可执行的文风基准：视角、句式、节奏、对话比例、禁区",
+    "style_guide": PLAN_SHAPE["style_guide"],
     "characters": PLAN_SHAPE["characters"],
     "foreshadowing_overview": "计划埋设与回收的伏笔",
     "story_arcs": [
@@ -141,18 +149,14 @@ REVISION_SHAPE = {
 
 
 def planning_messages(book: Book, settings: Settings) -> list[dict[str, str]]:
-    docs = [
-        doc(settings, "SKILL.md"),
-        doc(settings, "references/flows/phase2-planning.md"),
-        doc(settings, "references/guides/outline-template.md"),
-        doc(settings, "references/guides/character-template.md"),
-        doc(settings, "references/guides/title-guide.md"),
-    ]
+    docs = _planning_docs(settings)
     instructions = (
         "\n\n## 本次任务\n"
         "用户已经完成书籍配置，请直接生成全书设定和分章规划。不要重新提问，不要要求确认，不要调用工具。\n"
         f"必须输出恰好 {book.total_chapters} 章，chapterNumber 从 1 连续到 {book.total_chapters}。"
-        "每章只承担该章自己的推进，不把同一事件重复写成多章。所有主要人物的小传与动机要能支撑全书。\n"
+        "每章只承担该章自己的推进，不把同一事件重复写成多章。所有主要人物的小传与动机要能支撑全书；"
+        "contradiction、flaw、habit、voice、boundary、fear 六项必须写出该人物独有的具体内容，"
+        "不能只填“复杂”“沉默寡言”“有底线”之类的空标签。\n"
         "请只输出以下结构的 JSON（示例中的文字必须换成你的创作）：\n"
         + _json(PLAN_SHAPE)
     )
@@ -172,7 +176,10 @@ def _planning_docs(settings: Settings) -> list[str]:
         doc(settings, "references/flows/phase2-planning.md"),
         doc(settings, "references/guides/outline-template.md"),
         doc(settings, "references/guides/character-template.md"),
+        doc(settings, "references/guides/character-building.md"),
         doc(settings, "references/guides/title-guide.md"),
+        CHARACTER_DEPTH_RULES,
+        NATURAL_PROSE_RULES,
     ]
 
 
@@ -187,7 +194,9 @@ def blueprint_messages(
         f"必须返回恰好 {len(segments)} 个 story_arcs，与用户给出的章节分段逐项一一对应；不得增删、合并或调整顺序。"
         "各阶段连起来必须覆盖完整起承转合，前后因果衔接，最后一阶段必须完成签约模式要求。"
         "这一步只输出蓝图，不要输出 chapters。\n"
-        "为后续分章保持一致：人物动机、世界规则与关键伏笔必须明确，阶段里程碑不能互相重复。\n"
+        "为后续分章保持一致：人物动机、世界规则与关键伏笔必须明确，阶段里程碑不能互相重复。"
+        "每个人物的 contradiction、flaw、habit、voice、boundary、fear 都必须具体到能指导正文写作，"
+        "不能只填性格标签；style_guide 要写明如何让不同人物说不同的话、如何用选择和行动表现性格。\n"
         "请只输出以下结构的 JSON（示例文字必须换成你的创作）：\n"
         + _json(BLUEPRINT_SHAPE)
     )
@@ -304,7 +313,13 @@ def _chapter_context(
             "role": c.get("role"),
             "identity": c.get("identity"),
             "personality": c.get("personality"),
+            "contradiction": c.get("contradiction", ""),
+            "flaw": c.get("flaw", ""),
+            "habit": c.get("habit", ""),
+            "voice": c.get("voice", ""),
+            "boundary": c.get("boundary", ""),
             "motivation": c.get("motivation"),
+            "fear": c.get("fear", ""),
             "arc": c.get("arc"),
             "relationships": c.get("relationships"),
         }
@@ -346,6 +361,8 @@ def writer_messages(
         doc(settings, "SKILL.md"),
         doc(settings, "references/guides/chapter-guide.md"),
         doc(settings, "references/guides/chapter-template.md"),
+        CHARACTER_DEPTH_RULES,
+        NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
     min_words = int(book.min_words_per_chapter)
@@ -380,6 +397,8 @@ def expand_messages(
         doc(settings, "SKILL.md"),
         doc(settings, "references/guides/content-expansion.md"),
         doc(settings, "references/guides/chapter-template.md"),
+        CHARACTER_DEPTH_RULES,
+        NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
     instructions = (
@@ -412,6 +431,8 @@ def repair_messages(
         doc(settings, "SKILL.md"),
         doc(settings, "references/guides/chapter-guide.md"),
         doc(settings, "references/guides/chapter-template.md"),
+        CHARACTER_DEPTH_RULES,
+        NATURAL_PROSE_RULES,
     ]
     n = int(chapter_plan["chapterNumber"])
     instructions = (
@@ -424,6 +445,57 @@ def repair_messages(
     user = context + "\n\n当前章节草稿（JSON）：\n" + _json(current_draft)
     return [
         {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def polish_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str,
+    current_draft: dict[str, Any],
+    settings: Settings,
+) -> list[dict[str, str]]:
+    """定稿前的保真编辑：不负责加剧情或凑字数，只消除确实存在的模板化表达。"""
+
+    n = int(chapter_plan["chapterNumber"])
+    instructions = (
+        f"\n\n## 本次任务：第 {n} 章自然叙事审校（定稿编辑，不是扩写或重写）\n"
+        "先读懂本章要办的事、在场人物各自想要什么/怕什么，再按表达、场景、局部因果三层检查。"
+        "只修有原文证据且确实影响阅读的问题，采用最小改法；没有问题的句子和段落原样保留，"
+        "不要为了显得改得多而重写，也不按词表机械替换。\n"
+        "检查顺序：\n"
+        "- 表达层：删去空泛升华、同义情绪总结、复述、元话语、机械排比、说明书式对白和无来源的装饰细节。"
+        "动作和上下文已说清情绪时停在动作上；但动作说不出的必要心理（权衡、误判、隐瞒）必须保留，不能为了“去味”删光心理。\n"
+        "- 场景层：若关键冲突或选择只用概述带过，可把本章已经确定的行动写成具体场面，补入视角人物会注意的一两个准确细节、"
+        "带目的的对话或阻力。不新增事件、后果、人物或设定，不把每件小事都拉成长场景；该概述的过场仍概述。\n"
+        "- 局部因果层：看人物是否只依据自己已知的信息行动，决定是否有前文动机或当下压力支撑，时间、伤势、物件与关系有无跳步。"
+        "若只需一句已可推知的桥接可以补；若必须新增秘密、事件或改变后续才能修，保留原稿，不要偷偷改写。\n"
+        "硬约束：\n"
+        "1. 保留全部已发生事件、事实、数字、时间顺序、否定与因果；不新增事件、角色、设定、线索、回忆或结局，不改章末状态与钩子。\n"
+        "2. 保持视角人物的知识边界和叙述人称，不突然全知、不替人物解释其没意识到的真相；不改称呼、关系、人物动机。\n"
+        "3. 保留三个部分的全部有效信息与字段结构，notes 中已登记的伏笔、预告、新词不得丢失；不得用概括句替换完整场景。\n"
+        "4. 可以删去重复解释、空泛升华、元话语、机械排比和同义堆叠，但不能把字数压到最低要求以下，"
+        "也不得靠新增无意义细节补长度。若没有足够把握既提质又保真，直接原样返回。\n"
+        "5. 优先处理：已成段、反复出现、最影响自然度或人物可信度的问题，而不是孤立的标点、单个词或有意排比。"
+        "保留有效冲突、潜台词、爽点和人物自己的语气；不确定是否更好就保持原样。\n\n"
+        "只输出一个修订后的完整 JSON 对象：\n"
+        + _json(REVISION_SHAPE)
+        + "\nchange_note 用一句话说明实际修改；未改动时写“保留原稿”。"
+    )
+    context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
+    user = context + "\n\n待审校的当前章节草稿（JSON）：\n" + _json(current_draft)
+    return [
+        {
+            "role": "system",
+            "content": (
+                "你是长篇小说定稿前的自然叙事编辑。"
+                + _system([NATURAL_PROSE_RULES, CHARACTER_DEPTH_RULES])
+                + instructions
+            ),
+        },
         {"role": "user", "content": user},
     ]
 

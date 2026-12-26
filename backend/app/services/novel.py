@@ -19,7 +19,15 @@ class StoryCharacter(BaseModel):
     identity: str = Field(min_length=1, max_length=800)
     appearance: str = Field(min_length=1, max_length=800)
     personality: str = Field(min_length=1, max_length=800)
+    # 新规划的六项由 planner._validate_blueprint 强制要求。这里保留空字符串
+    # 默认值，以便旧已批准规划仍可通过 StoryPlan.model_validate 写项目计划。
+    contradiction: str = Field(default="", max_length=800)
+    flaw: str = Field(default="", max_length=800)
+    habit: str = Field(default="", max_length=800)
+    voice: str = Field(default="", max_length=800)
+    boundary: str = Field(default="", max_length=800)
     motivation: str = Field(min_length=1, max_length=800)
+    fear: str = Field(default="", max_length=800)
     arc: str = Field(min_length=1, max_length=800)
     relationships: str = Field(min_length=1, max_length=1000)
     notes: str = Field(default="", max_length=800)
@@ -339,7 +347,13 @@ def render_characters(book: Any, characters: list[StoryCharacter]) -> str:
                 f"- 身份：{c.identity}",
                 f"- 外貌：{c.appearance}",
                 f"- 性格：{c.personality}",
-                f"- 核心动机：{c.motivation}",
+                f"- 内在矛盾：{c.contradiction}",
+                f"- 致命缺陷与代价：{c.flaw}",
+                f"- 压力下的习惯或重复错误：{c.habit}",
+                f"- 说话方式与声纹：{c.voice}",
+                f"- 底线与可能越界的条件：{c.boundary}",
+                f"- 核心欲望与当前目标：{c.motivation}",
+                f"- 核心恐惧：{c.fear}",
                 f"- 人物弧光：{c.arc}",
                 f"- 人物关系：{c.relationships}",
                 f"- 备注：{c.notes or '无'}",

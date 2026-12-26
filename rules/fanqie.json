@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 3,
+  "revision": 4,
   "updated_at": "2026-12-26",
   "base_url": "https://fanqienovel.com",
   "common_params": {
@@ -31,6 +31,11 @@
       "method": "GET",
       "path": "/app/book/label_list/v0/",
       "query": {"gender": "{gender}"}
+    },
+    "label_config": {
+      "method": "GET",
+      "path": "/app/node/config/list",
+      "query": {"config_key": "serial_book_label_setting"}
     },
     "create_book": {
       "method": "POST",
@@ -69,17 +74,19 @@
         "book_name": "book_name",
         "gender": "gender",
         "abstract": "abstract",
-        "category_id": "category_id",
-        "label_ids": "label_id_list",
-        "protagonist_1": "protagonist_name_1",
-        "protagonist_2": "protagonist_name_2",
+        "category": "category",
+        "thumb_uri": "thumb_uri",
+        "roles": "roles",
+        "activity_id": "activity_id",
+        "is_self_pic": "is_self_pic",
+        "label_list": "label_list",
         "sign_pattern": "sign_pattern"
       },
-      "fixed": {"original_type": "1"}
+      "fixed": {}
     },
     "new_article": {
       "fields": {"book_id": "book_id"},
-      "fixed": {"need_reuse": "0"}
+      "fixed": {"need_reuse": "1"}
     },
     "publish_article": {
       "fields": {
@@ -97,7 +104,7 @@
         "device_platform": "pc",
         "speak_type": "0",
         "timer_status": "0",
-        "timer_time": "0",
+        "timer_time": "",
         "timer_chapter_preview": "[]",
         "has_chapter_ad": "false",
         "chapter_ad_types": ""
@@ -117,11 +124,14 @@
   "item_fields": {
     "category": {
       "id": ["category_id", "id", "categoryId"],
-      "name": ["category_name", "name", "categoryName"]
+      "name": ["category_name", "name", "categoryName"],
+      "group_name": ["label", "category_label"]
     },
     "label": {
       "id": ["label_id", "id", "labelId"],
-      "name": ["label_name", "name", "labelName"]
+      "name": ["label_name", "name", "labelName"],
+      "group_id": ["group_id", "groupId"],
+      "group_name": ["group_name", "groupName"]
     },
     "book": {
       "id": ["book_id", "id", "bookId"],

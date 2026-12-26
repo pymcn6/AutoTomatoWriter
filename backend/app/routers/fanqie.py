@@ -88,6 +88,33 @@ def _named(items: Any) -> list[dict[str, str]]:
     return result
 
 
+def _label_options(items: Any) -> list[dict[str, Any]]:
+    """Return catalog labels with their group limit metadata for safe UI selection."""
+
+    result: list[dict[str, Any]] = []
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {
+            "id": str(item.get("id", "")),
+            "name": str(item.get("name", "")),
+        }
+        for key in ("group_id", "group_name"):
+            if item.get(key) not in (None, ""):
+                entry[key] = str(item[key])[:120]
+        if "max_count" in item:
+            try:
+                entry["max_count"] = max(0, int(item["max_count"]))
+            except (TypeError, ValueError):
+                pass
+        if "required" in item:
+            entry["required"] = bool(item["required"])
+        result.append(entry)
+    return result
+
+
 @router.get("/status")
 def fanqie_status(
     request: Request, db: Session = Depends(get_db)
@@ -211,11 +238,11 @@ async def fanqie_categories(
 @router.get("/labels")
 async def fanqie_labels(
     request: Request, gender: str = Query(default="male")
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     code = _gender_code(gender)
     fanqie = _load_service(request)
     try:
-        return _named(await fanqie.list_labels(code))
+        return _label_options(await fanqie.list_labels(code))
     except ServiceError as exc:
         raise _map_error(exc) from exc
 

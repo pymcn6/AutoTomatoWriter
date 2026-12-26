@@ -22,7 +22,7 @@
 
 ## 书籍与任务
 
-Book 字段：`id,title,synopsis,genre,audience,tone,core_hook,setting,protagonist,supporting,main_conflict,innovation,extra_notes,total_chapters,min_words_per_chapter,target_words_per_chapter,auto_publish,pause_after_planning,sign_pattern,platform_category_id,platform_category_name,platform_labels,platform_protagonist_1,platform_protagonist_2,status,created_at,updated_at,completed_at,fanqie_book_id`。`audience` 为 `male|female`，`sign_pattern` 为 `"1"`（完结）或 `"0"`（连载，需按账号实际权限选择）。`platform_labels` 为 `[{"id":"...","name":"..."}]`。`status` 使用 `draft|queued|planning|waiting_approval|writing|completed|failed|paused|cancelled`。
+Book 字段：`id,title,synopsis,genre,audience,tone,core_hook,setting,protagonist,supporting,main_conflict,innovation,extra_notes,total_chapters,min_words_per_chapter,target_words_per_chapter,auto_publish,pause_after_planning,sign_pattern,platform_category_id,platform_category_name,platform_labels,platform_protagonist_1,platform_protagonist_2,status,created_at,updated_at,completed_at,fanqie_book_id`。`audience` 为 `male|female`，`sign_pattern` 为 `"1"`（完结）或 `"0"`（连载，需按账号实际权限选择）。`platform_labels` 为 `[{"id":"...","name":"...","group_id":"...","group_name":"..."}]`；后两项用于按平台分组限额，新目录可用，旧数据可缺省。`status` 使用 `draft|queued|planning|waiting_approval|writing|completed|failed|paused|cancelled`。
 
 Book 写字段及默认值：`title*`（2–15 字）、`synopsis*`（50–500 字）、`genre*`、`audience="male"`、`tone*`、`core_hook*`、`setting*`、`protagonist*`、`supporting*`、`main_conflict*`、`innovation*`、`extra_notes=""`、`total_chapters=30`（正整数）、`target_words_per_chapter=2000`（正整数）、`min_words_per_chapter=0`（0 表示取目标的 80%，否则不能高于目标值）、`auto_publish=true`、`pause_after_planning=false`、`sign_pattern="1"`、`platform_category_id=""`、`platform_category_name=""`、`platform_labels=[]`、`platform_protagonist_1=""`、`platform_protagonist_2=""`。章节数、每章目标与最低字数不再设置固定业务上限（仅保留正数、最小不高于目标值等语义校验与可精确保存的数值范围）。带 `*` 的文本字段去掉空白后至少 2 字。支持 `PATCH` 编辑；有活动任务时返回 409 `JOB_ACTIVE`。
 
@@ -59,7 +59,7 @@ Publication 状态：`queued|publishing|published|failed|needs_attention|cancell
 - `POST /api/fanqie/credentials` `{cookie,csrf_token?}` → 验证并保存 Cookie：先规整输入，未提供 `csrf_token` 时用该 Cookie 向番茄作者接口自动申请写令牌，再用它探测登录并读取作品数。验证成功后在同一事务里加密保存 Cookie 与写令牌并写入最近探测 `ok`，返回状态；任何一步失败都不替换已有凭据。手动填写 `csrf_token` 时只检查格式，跳过自动申请；没有可用的无损写权限探测，因此保存成功只代表 Cookie 已探测有效，不能视为写令牌已验证。`cookie` 必填（最多 20000 字符，服务端规整到最多 12000，只接受可见 ASCII）；`csrf_token` 可省略或留空，填写时最多 4000 字符。失败：400 `FANQIE_CREDENTIAL_INVALID`（输入格式）、401 `FANQIE_AUTH`（番茄登录态无效，包括自动申请写令牌时所有路由均返回 401/403）、429 `FANQIE_RATE_LIMITED` 或 502 `FANQIE_CSRF_FAILED`/其他上游错误。
 - `DELETE /api/fanqie/credentials` → 清除已保存的 Cookie 与写令牌，返回状态；也会清理旧版扫码流程遗留的临时登录状态。
 - `POST /api/fanqie/probe` → 返回状态；验证登录并尽量读取分类与书籍。凭据无效更新为 `auth_error`；限流 `rate_limited`；网络错误 `error`；成功 `ok`。不让探测失败变成 500。
-- `GET /api/fanqie/categories?gender=male|female` → `[{"id":"...","name":"..."}]`；`GET /api/fanqie/labels?gender=...` 同结构。未配置番茄账号返回 409 `FANQIE_NOT_CONFIGURED`，平台失败返回 502/401 等带错误码的 JSON。
+- `GET /api/fanqie/categories?gender=male|female` → 当前频道的主分类 `[{"id":"...","name":"..."}]`；`GET /api/fanqie/labels?gender=...` 返回内容标签，另带 `group_id`、`group_name`、`max_count`（实时平台上限）与 `required`。未配置番茄账号返回 409 `FANQIE_NOT_CONFIGURED`，平台失败返回 502/401 等带错误码的 JSON。
 - `GET /api/fanqie/books?fallback=false|true` → 同样的 id/name 数组（可附原始可用字段，只选安全标量）。
 - 升级启动、保存凭据或清除凭据时会删除旧版扫码留下的 `fanqie_login_pending_encrypted`；已经加密保存的 Cookie 与写令牌不受影响。原 `/api/fanqie/login/*` 扫码接口已移除。
 - `GET /api/rules` → RuleService.meta 的结果；`GET /api/rules/content` → `{...meta, rules: 当前规则 JSON}`；`POST /api/rules/refresh` → `{"ok":bool,"updated":bool,"revision":int,"message":string,"checked_at":string}`。
@@ -67,7 +67,8 @@ Publication 状态：`queued|publishing|published|failed|needs_attention|cancell
 ## worker 行为
 
 - 启动时 `init_db`，首次创建管理员并生成随机初始授权码，打印到日志并写 `data_dir/initial-access-code.txt`（仅首次、仅该文件，不写日志以外的位置）。改密成功后删除该文件。管理员唯一。
-- 后台循环：领取 queued job → 必要时规划 → `waiting_approval` 或继续 → 逐章调用角色路由生成/修复至超过最低字数 → 保存/验证 → 汇总 → 若 `auto_publish=true` 调用发布 → 完成。每个角色按 `route_entries` 顺序尝试全部候选（同模型的不同挡位分别算候选），某条失败后继续下一条。模型默认或条目显式指定的非 `phase` 挡位覆盖内置分阶段策略。章节检查点、失败原因和事件写数据库；重启可续跑，不重复已完成章节。发布前需要时可自动建番茄书：无 `fanqie_book_id` 时用书的平台字段调用 `create_book` 并保存 id；字段不足则失败并给出明确原因。发布成功后保存 `fanqie_item_id`，重试不得重复建章或重复发布已成功项。
+- 后台循环：领取 queued job → 必要时规划 → `waiting_approval` 或继续 → 逐章调用角色路由生成/修复至超过最低字数 → 经 `repair` 路由（缺失时回退 `writer`）做一次保真自然叙事审校，候选字数不达标或调用/格式失败则保留原稿 → 保存/验证 → 汇总 → 若 `auto_publish=true` 调用发布 → 完成。审校事件 `step="polish"`，不增加章节 `retry_count`。每个角色按 `route_entries` 顺序尝试全部候选（同模型的不同挡位分别算候选），某条失败后继续下一条。模型默认或条目显式指定的非 `phase` 挡位覆盖内置分阶段策略。章节检查点、失败原因和事件写数据库；重启可续跑，不重复已完成章节。发布前需要时可自动建番茄书：无 `fanqie_book_id` 时用书的平台字段调用 `create_book` 并保存 id；字段不足则失败并给出明确原因。发布成功后保存 `fanqie_item_id`，重试不得重复建章或重复发布已成功项。
+- 建书前按实时标签目录与分组上限校验：`FANQIE_LABEL_INVALID` 表示所选标签已下架或不在当前频道，`FANQIE_LABEL_LIMIT_EXCEEDED` 表示某组超过上限，`FANQIE_LABEL_REQUIRED` 表示缺少必选组。这三种情况在发出建书请求前失败；按提示在书籍设置中调整标签后重试即可，不会产生部分创建。
 - 暂停/取消在步骤之间检查；取消后保留已生成内容。`needs_attention` 时停止该发布，不自动重试。网络临时故障按有限次数退避重试；读接口可重试，发布请求结果不明不能重试。
 - 规则刷新循环：若 `rule_refresh_hours > 0`，启动后先检查一次，再按间隔检查；手动刷新走同一服务。`worker_enabled=false` 时不启动循环。
 - 单进程 SQLite。设置 busy timeout/WAL，短事务，外部请求期间不持有长事务。

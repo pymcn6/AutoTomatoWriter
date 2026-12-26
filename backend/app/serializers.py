@@ -68,11 +68,19 @@ def book_base(book: Book) -> dict[str, Any]:
         if isinstance(value, datetime):
             value = iso(value)
         elif name == "platform_labels":
-            value = [
-                {"id": str(item.get("id", "")), "name": str(item.get("name", ""))}
-                for item in (value or [])
-                if isinstance(item, dict)
-            ]
+            labels: list[dict[str, str]] = []
+            for item in value or []:
+                if not isinstance(item, dict):
+                    continue
+                label = {
+                    "id": str(item.get("id", "")),
+                    "name": str(item.get("name", "")),
+                }
+                for key in ("group_id", "group_name"):
+                    if item.get(key) not in (None, ""):
+                        label[key] = str(item[key])[:120]
+                labels.append(label)
+            value = labels
         elif name == "platform_category_id":
             value = value or ""
         elif name == "platform_category_name":

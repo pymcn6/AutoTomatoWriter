@@ -25,6 +25,8 @@ _CSRF_KEY = "fanqie_csrf_encrypted"
 _UPDATED_KEY = "fanqie_credentials_updated_at"
 _LEGACY_QR_PENDING_KEY = "fanqie_login_pending_encrypted"
 _CSRF_VERSION = "1.2.22"
+# 当前番茄创建页在未自行上传/生成封面时提交的官方默认封面。
+_DEFAULT_BOOK_COVER_URI = "novel-static/7107d91219967759d105674fa8393923"
 _CSRF_TOKEN_ROUTES = (
     "publish_article",
     "create_book",
@@ -33,6 +35,7 @@ _CSRF_TOKEN_ROUTES = (
     "books_fallback",
     "categories",
     "labels",
+    "label_config",
     "volumes",
 )
 
@@ -601,7 +604,7 @@ class FanqieService:
                 return items
         return []
 
-    def _named_items(self, data: Any, kind: str) -> list[dict[str, str]]:
+    def _named_items(self, data: Any, kind: str) -> list[dict[str, Any]]:
         fields = self.rules.require_item(kind)
         extract_name = {
             "category": "categories",
@@ -609,7 +612,7 @@ class FanqieService:
             "book": "book_list",
             "volume": "volumes",
         }[kind]
-        items: list[dict[str, str]] = []
+        items: list[dict[str, Any]] = []
         seen: set[str] = set()
         for source in self._extract_list(data, extract_name):
             if not isinstance(source, dict):
@@ -622,7 +625,24 @@ class FanqieService:
             if not item_id_text or item_id_text in seen:
                 continue
             seen.add(item_id_text)
-            items.append({"id": item_id_text, "name": str(name).strip()[:120]})
+            normalized: dict[str, Any] = {
+                "id": item_id_text,
+                "name": str(name).strip()[:120],
+            }
+            # 分类/标签目录带分组元数据；标签上限也可来自平台配置。
+            for attribute in ("group_id", "group_name"):
+                candidates = getattr(fields, attribute, [])
+                value = next(
+                    (
+                        source.get(key)
+                        for key in candidates
+                        if source.get(key) not in (None, "")
+                    ),
+                    None,
+                )
+                if value is not None:
+                    normalized[attribute] = str(value).strip()[:120]
+            items.append(normalized)
         return items
 
     @staticmethod
@@ -635,13 +655,123 @@ class FanqieService:
         if gender not in ("0", "1"):
             raise ServiceError("FANQIE_GENDER_INVALID", "频道参数不正确。")
         data = await self._request("categories", variables={"gender": gender})
-        return self._named_items(data, "category")
+        # 番茄目录同时含主分类、主题、角色、情节分类。旧表单只有单值字段，
+        # 仅把可作为 category 提交的主分类暴露出来，避免把附属分类误当主分类。
+        return [
+            {"id": item["id"], "name": item["name"]}
+            for item in self._named_items(data, "category")
+            if item.get("group_name") in (None, "", "主分类")
+        ]
 
-    async def list_labels(self, gender: str) -> list[dict[str, str]]:
+    def _label_group_limits(self, data: Any) -> dict[str, dict[str, Any]]:
+        """Read the live per-group selection limits for Fanqie content labels."""
+
+        limits: dict[str, dict[str, Any]] = {}
+        for entry in self._flatten_items(data, list(self.rules.child_list_keys)):
+            if not isinstance(entry, dict):
+                raise ServiceError(
+                    "FANQIE_LABEL_CONFIG_INVALID",
+                    "番茄标签分组配置格式异常，请稍后重试；未发出建书请求。",
+                )
+            group_id = self._scalar_id(entry.get("group_id"))
+            try:
+                max_count = int(entry.get("max_count"))
+            except (TypeError, ValueError):
+                max_count = -1
+            required_raw = str(entry.get("required", "0")).strip().lower()
+            if required_raw not in ("0", "1", "true", "false"):
+                max_count = -1
+            if not group_id or max_count < 0 or group_id in limits:
+                raise ServiceError(
+                    "FANQIE_LABEL_CONFIG_INVALID",
+                    "番茄标签分组配置缺少有效的分组、上限或存在重复项，请稍后重试；未发出建书请求。",
+                )
+            required = required_raw in ("1", "true")
+            if required and max_count == 0:
+                raise ServiceError(
+                    "FANQIE_LABEL_CONFIG_INVALID",
+                    "番茄标签必选分组的可选上限为 0，配置无法满足，请稍后重试；未发出建书请求。",
+                )
+            limits[group_id] = {
+                "group_name": str(entry.get("name") or entry.get("group_name") or "").strip()[:120],
+                "max_count": max_count,
+                "required": required,
+            }
+        if not limits:
+            raise ServiceError(
+                "FANQIE_LABEL_CONFIG_INVALID",
+                "番茄没有返回可用的标签分组配置，请稍后重试；未发出建书请求。",
+            )
+        return limits
+
+    async def _load_label_catalog(
+        self, gender: str
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Fetch and intersect the label catalog with the authoritative group config."""
+
+        data = await self._request("labels", variables={"gender": gender})
+        items = self._named_items(data, "label")
+        config = await self._request("label_config")
+        limits = self._label_group_limits(config)
+        catalog: list[dict[str, Any]] = []
+        for item in items:
+            limit = limits.get(str(item.get("group_id") or ""))
+            if limit is None:
+                # 目录中的孤儿/停用标签不属于当前发布配置，不能展示或提交。
+                continue
+            if limit.get("group_name"):
+                item["group_name"] = limit["group_name"]
+            item["max_count"] = limit["max_count"]
+            item["required"] = limit["required"]
+            catalog.append(item)
+        return catalog, limits
+
+    async def list_labels(self, gender: str) -> list[dict[str, Any]]:
         if gender not in ("0", "1"):
             raise ServiceError("FANQIE_GENDER_INVALID", "频道参数不正确。")
-        data = await self._request("labels", variables={"gender": gender})
-        return self._named_items(data, "label")
+        catalog, _limits = await self._load_label_catalog(gender)
+        return catalog
+
+    async def _validate_book_labels(self, gender: str, label_ids: list[str]) -> None:
+        """Fail before create_book when selected labels break the live platform rules."""
+
+        catalog, limits = await self._load_label_catalog(gender)
+        by_id = {str(item.get("id")): item for item in catalog}
+        missing = [label_id for label_id in label_ids if label_id not in by_id]
+        if missing:
+            raise ServiceError(
+                "FANQIE_LABEL_INVALID",
+                f"所选平台标签已不在当前频向的番茄目录中（{'、'.join(missing[:5])}）。"
+                "请在书籍设置的平台信息中重新选择后再发布。",
+            )
+        counts: dict[str, int] = {}
+        groups: dict[str, dict[str, Any]] = {}
+        for label_id in label_ids:
+            item = by_id[label_id]
+            group_id = str(item.get("group_id") or "")
+            if not group_id or "max_count" not in item or group_id not in limits:
+                raise ServiceError(
+                    "FANQIE_LABEL_CONFIG_INVALID",
+                    "所选番茄标签缺少有效的分组限额，请重新选择后再发布；未发出建书请求。",
+                )
+            counts[group_id] = counts.get(group_id, 0) + 1
+            groups[group_id] = item
+        for group_id, count in counts.items():
+            item = groups[group_id]
+            group_name = str(item.get("group_name") or "未命名分组")
+            maximum = int(item["max_count"])
+            if count > maximum:
+                raise ServiceError(
+                    "FANQIE_LABEL_LIMIT_EXCEEDED",
+                    f"番茄内容标签「{group_name}」最多选择 {maximum} 个，当前已选 {count} 个。"
+                    "请在书籍设置的平台信息中减少后再发布。",
+                )
+        for group_id, limit in limits.items():
+            if limit.get("required") and counts.get(group_id, 0) == 0:
+                raise ServiceError(
+                    "FANQIE_LABEL_REQUIRED",
+                    f"番茄内容标签「{limit.get('group_name') or '未命名分组'}」为必选，请先在书籍设置中选择至少一个。",
+                )
 
     async def list_books(self, *, fallback: bool = False) -> list[dict[str, str]]:
         names = ["book_list", "books_fallback"] if fallback else ["book_list"]
@@ -696,22 +826,38 @@ class FanqieService:
         category_text = str(category_id).strip()
         if not category_text:
             raise ServiceError("FANQIE_CATEGORY_MISSING", "请先选择番茄分类。")
-        label_text = (
-            ",".join(str(item).strip() for item in label_ids if str(item).strip())
-            if isinstance(label_ids, (list, tuple))
-            else str(label_ids).strip()
+        primary_categories = {item["id"] for item in await self.list_categories(gender)}
+        if category_text not in primary_categories:
+            raise ServiceError(
+                "FANQIE_CATEGORY_INVALID",
+                "所选番茄分类已失效或不是当前频向的主分类。旧版本可能保存了附属分类；"
+                "请在书籍设置中重新选择唯一的主分类后再发布。",
+            )
+        raw_label_ids = (
+            label_ids if isinstance(label_ids, (list, tuple)) else [label_ids]
         )
+        label_values: list[str] = []
+        for raw in raw_label_ids:
+            for item in re.split(r"[,\s]+", str(raw).strip()):
+                if item and item not in label_values:
+                    label_values.append(item)
         p1, p2 = protagonist_1.strip()[:5], protagonist_2.strip()[:5]
         if not p1:
             raise ServiceError("FANQIE_PROTAGONIST_MISSING", "请填写番茄主角名，最多 5 个字符。")
+        # 旧版本只读取名称、没有向用户展示分组上限；现在必须在发出建书请求前
+        # 用实时目录与配置校验，避免把注定被平台参数错误拒绝的请求发出去。
+        await self._validate_book_labels(gender, label_values)
+        roles = [name for name in (p1, p2) if name]
         fields = {
             "book_name": name,
             "gender": gender,
             "abstract": abstract_line,
-            "category_id": category_text,
-            "label_ids": label_text,
-            "protagonist_1": p1,
-            "protagonist_2": p2,
+            "category": category_text,
+            "thumb_uri": _DEFAULT_BOOK_COVER_URI,
+            "roles": json.dumps(roles, ensure_ascii=False, separators=(",", ":")),
+            "activity_id": "0",
+            "is_self_pic": "0",
+            "label_list": ",".join(label_values),
             "sign_pattern": sign_pattern,
         }
         data = await self._request("create_book", fields=fields)

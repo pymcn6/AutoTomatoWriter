@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -20,12 +20,13 @@ from .models import RuleVersion, utcnow
 logger = logging.getLogger("autotomato.rules")
 
 _PATH_RE = re.compile(r"^/api/author/[A-Za-z0-9_./-]+$")
-# 番茄创建页当前使用这两个只读列表接口；它们不在旧的 /api/author 命名空间下。
+# 番茄创建页当前使用这些只读目录接口；它们不在旧的 /api/author 命名空间下。
 # 只放行精确路径，不接受任意 /app 路径，避免扩大规则可触达的接口范围。
 _EXTRA_ALLOWED_PATHS = frozenset(
     {
         "/app/book/category_list/v0/",
         "/app/book/label_list/v0/",
+        "/app/node/config/list",
     }
 )
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
@@ -100,13 +101,22 @@ class ItemFields(BaseModel):
 
     id: list[str]
     name: list[str]
+    # 标签接口把分组和上限放在目录/配置里；分组字段用于在界面上按组限额。
+    group_id: list[str] = Field(default_factory=list)
+    group_name: list[str] = Field(default_factory=list)
 
-    @field_validator("id", "name")
+    @field_validator("id", "name", "group_id", "group_name")
     @classmethod
     def check_fields(cls, value: list[str]) -> list[str]:
-        if not value or any(not _FIELD_RE.fullmatch(item) for item in value):
+        if any(not _FIELD_RE.fullmatch(item) for item in value):
             raise ValueError("条目的字段路径不合法")
         return value
+
+    @model_validator(mode="after")
+    def check_required_fields(self) -> "ItemFields":
+        if not self.id or not self.name:
+            raise ValueError("条目的 ID 与名称字段路径不能为空")
+        return self
 
 
 class RuleSet(BaseModel):
@@ -208,6 +218,7 @@ def validate_rules(payload: Any) -> RuleSet:
     for name in (
         "categories",
         "labels",
+        "label_config",
         "create_book",
         "book_list",
         "books_fallback",
@@ -241,8 +252,10 @@ class RuleService:
         if active is not None:
             bundled_raw = self.settings.bundled_rules_path.read_text(encoding="utf-8")
             bundled = load_rules_text(bundled_raw)
-            active_rules = load_rules_text(active.raw_text)
-            if bundled.revision > active_rules.revision:
+            # 比较版本只需验证数据模型，不能先要求旧规则具备新 bundle 才有的
+            # label_config 等路由；否则升级前重启会先被旧版本自身卡死。
+            stored = RuleSet.model_validate(json.loads(active.raw_text))
+            if bundled.revision > stored.revision:
                 # 应用升级时自带的只读路由修复必须能替换旧数据库中的活动规则；
                 # 否则 bootstrap 会永久沿用旧版本，直到管理员手动上传规则。
                 with self._lock:
@@ -265,7 +278,7 @@ class RuleService:
                     self._cache_rules = None
                 logger.info(
                     "已更新内置番茄规则 revision=%s -> %s",
-                    active_rules.revision,
+                    stored.revision,
                     bundled.revision,
                 )
                 return installed

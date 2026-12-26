@@ -114,6 +114,26 @@ def _finish_reason_error(result: LLMResult, context: str) -> None:
 
 
 def _validate_blueprint(blueprint: StoryBlueprint, range_count: int) -> None:
+    required_character_fields = (
+        "contradiction",
+        "flaw",
+        "habit",
+        "voice",
+        "boundary",
+        "fear",
+    )
+    for character in blueprint.characters:
+        missing = [
+            field
+            for field in required_character_fields
+            if len(str(getattr(character, field) or "").strip()) < 2
+        ]
+        if missing:
+            raise ServiceError(
+                "LLM_SCHEMA_INVALID",
+                f"全书蓝图人物「{character.name}」缺少具体的{'、'.join(missing)}内容；"
+                "候选必须分别写出内在矛盾、致命缺陷、压力习惯、声线、越界条件和核心恐惧，不能留空或只写空标签。",
+            )
     if len(blueprint.story_arcs) != range_count:
         raise ServiceError(
             "LLM_SCHEMA_INVALID",

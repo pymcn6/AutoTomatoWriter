@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -1168,3 +1169,123 @@ def test_invalid_platform_fields_fail_without_network_and_create_timeout_needs_c
         assert final_detail["status"] == "completed"
         assert [c["publication"]["status"] for c in final_detail["chapters"]] == ["published"] * 5
         assert [c["publication"]["attempts"] for c in final_detail["chapters"]] == [2, 1, 1, 1, 1]
+
+
+def test_polish_stage_runs_bounded_fidelity_edit_after_wordcount(tmp_path: Path) -> None:
+    """正常达标章只多一次自然叙事审校；候选通过字数后才成为最终稿。"""
+
+    class CapturePolishLLM(LLMService):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings)
+            self.polish_messages: list[list[dict[str, str]]] = []
+
+        async def complete_with_model(self, model, messages, **kwargs: Any) -> LLMResult:
+            if kwargs.get("mock_kind") == "polish":
+                self.polish_messages.append(messages)
+            return await super().complete_with_model(model, messages, **kwargs)
+
+    settings = make_settings(tmp_path)
+    llm = CapturePolishLLM(settings)
+    wc = FakeWordCount(factor=1.1)  # 初稿已达标，不应进入扩写/修复。
+    app = build_app(settings, FanqieWorld(), wc, llm=llm)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="定稿审校测试", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        detail = client.get(f"/api/books/{book_id}").json()
+        chapter = detail["chapters"][0]
+        assert chapter["status"] == "completed" and chapter["summary"]
+        assert chapter["retry_count"] == 0
+        # 演示模式的审校输出比初稿多出后段句子，确认验收的是审校稿而非只记录了事件。
+        content = client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"]
+        assert "日志最后一页夹着另一把钥匙" in content
+        events = client.get(f"/api/jobs/{job_id}").json()["events"]
+        assert any(e["step"] == "polish" and "已应用保真修订" in e["message"] for e in events)
+        assert len(llm.polish_messages) == 1
+        prompt = "\n".join(item["content"] for item in llm.polish_messages[0])
+        for needle in ("表达层", "场景层", "局部因果层", "保留全部已发生事件", "不新增事件"):
+            assert needle in prompt
+
+
+def test_polish_candidate_below_wordcount_is_discarded_without_failing_chapter(tmp_path: Path) -> None:
+    """可选审校失败必须保留已通过检查的原稿，不增加修订次数，也不阻塞完成。"""
+
+    class RejectPolishWordCount(FakeWordCount):
+        async def count(self, file_path: Path, minimum: int) -> WordCountResult:
+            result = await super().count(file_path, minimum)
+            if ".polish.tmp.md" in Path(file_path).name:
+                return WordCountResult(
+                    word_count=max(0, minimum - 1),
+                    passed=False,
+                    exists=True,
+                    message="模拟审校稿字数不足。",
+                )
+            return result
+
+    settings = make_settings(tmp_path)
+    wc = RejectPolishWordCount(factor=1.1)
+    app = build_app(settings, FanqieWorld(), wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="审校回退测试", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        detail = client.get(f"/api/books/{book_id}").json()
+        chapter = detail["chapters"][0]
+        assert chapter["status"] == "completed" and chapter["word_count_pass"] is True
+        assert chapter["retry_count"] == 0 and chapter["summary"]
+        content = client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"]
+        assert "第一声汽笛穿过晨雾" in content
+        assert "日志最后一页夹着另一把钥匙" not in content
+        events = client.get(f"/api/jobs/{job_id}").json()["events"]
+        messages = "\n".join(e["message"] for e in events)
+        assert "自然叙事审校未应用，保留原稿" in messages
+        assert not any(".polish.tmp.md" in str(path) and path.exists() for path, _ in wc.count_calls)
+
+
+def test_polish_cannot_clear_or_rewrite_chapter_notes(tmp_path: Path) -> None:
+    """审校模型漏返回或改写备注时，只采用正文，原伏笔/术语/预告必须原样保留。"""
+
+    class IncompletePolishedNotesLLM(LLMService):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings)
+            self.original_notes: dict[str, str] | None = None
+
+        async def complete_with_model(self, model, messages, **kwargs: Any) -> LLMResult:
+            result = await super().complete_with_model(model, messages, **kwargs)
+            kind = kwargs.get("mock_kind")
+            payload = json.loads(result.text)
+            if kind == "draft":
+                self.original_notes = payload["notes"]
+            elif kind == "polish":
+                # 缺 foreshadowing/new_terms，且 next_preview 被改写；结构校验仍会通过。
+                payload["notes"] = {"next_preview": "模型试图覆盖的下章预告"}
+                return replace(result, text=json.dumps(payload, ensure_ascii=False))
+            return result
+
+    settings = make_settings(tmp_path)
+    llm = IncompletePolishedNotesLLM(settings)
+    app = build_app(settings, FanqieWorld(), FakeWordCount(factor=1.1), llm=llm)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="保留章节备注", total_chapters=1, auto_publish=False)
+        job_id = client.post(f"/api/books/{book['id']}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        detail = client.get(f"/api/books/{book['id']}").json()
+        assert detail["chapters"][0]["status"] == "completed"
+        content = client.get(f"/api/books/{book['id']}/chapters/1").json()["content_md"]
+        assert "日志最后一页夹着另一把钥匙" in content
+
+    assert llm.original_notes is not None
+    with sqlite3.connect(settings.data_dir / "autotomato.db") as db:
+        raw = db.execute("SELECT draft_json FROM chapters WHERE chapter_number = 1").fetchone()[0]
+    assert json.loads(raw)["notes"] == llm.original_notes

@@ -44,6 +44,8 @@ export interface RequestOptions {
 export interface PlatformLabel {
   id: string;
   name: string;
+  group_id?: string;
+  group_name?: string;
 }
 
 export interface PublicationSummary {
@@ -273,6 +275,10 @@ export interface FanqieCookieLoginPayload {
 export interface OptionItem {
   id: string;
   name: string;
+  group_id?: string;
+  group_name?: string;
+  max_count?: number;
+  required?: boolean;
 }
 
 export interface RulesMeta {

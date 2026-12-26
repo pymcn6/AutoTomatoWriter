@@ -156,7 +156,29 @@ export default function BookFormPage() {
       .then(([categoryList, labelList]) => {
         if (controller.signal.aborted) return;
         setCategories(Array.isArray(categoryList) ? categoryList.map((item) => ({ id: String(item.id), name: item.name })) : []);
-        setLabels(Array.isArray(labelList) ? labelList.map((item) => ({ id: String(item.id), name: item.name })) : []);
+        const fetchedLabels: OptionItem[] = Array.isArray(labelList)
+          ? labelList.map((item) => ({
+              ...item,
+              id: String(item.id),
+              name: String(item.name ?? ""),
+            }))
+          : [];
+        setLabels(fetchedLabels);
+        // 旧数据只保存了 id/name；读到最新目录后补回分组，便于按平台上限校验。
+        const catalogById = new Map(fetchedLabels.map((item) => [String(item.id), item]));
+        setForm((previous) => ({
+          ...previous,
+          platform_labels: previous.platform_labels.map((item) => {
+            const catalogItem = catalogById.get(String(item.id));
+            return catalogItem
+              ? {
+                  ...item,
+                  group_id: catalogItem.group_id ?? item.group_id,
+                  group_name: catalogItem.group_name ?? item.group_name,
+                }
+              : item;
+          }),
+        }));
       })
       .catch((error) => {
         if (isAbortError(error) || controller.signal.aborted) return;
@@ -199,15 +221,38 @@ export default function BookFormPage() {
   };
 
   const toggleLabel = (label: OptionItem) => {
+    const exists = form.platform_labels.some((item) => String(item.id) === String(label.id));
+    if (!exists && typeof label.max_count === "number" && label.group_id) {
+      const used = form.platform_labels.filter((item) => {
+        const catalogItem = labels.find((option) => String(option.id) === String(item.id));
+        return String(catalogItem?.group_id ?? item.group_id ?? "") === String(label.group_id);
+      }).length;
+      if (used >= label.max_count) {
+        setErrors((previous) => ({
+          ...previous,
+          platform_labels: `「${label.group_name || "未命名分组"}」最多选择 ${label.max_count} 个，请先取消一个已选标签。`,
+        }));
+        return;
+      }
+    }
     setForm((previous) => {
-      const exists = previous.platform_labels.some((item) => String(item.id) === String(label.id));
+      const alreadySelected = previous.platform_labels.some((item) => String(item.id) === String(label.id));
       return {
         ...previous,
-        platform_labels: exists
+        platform_labels: alreadySelected
           ? previous.platform_labels.filter((item) => String(item.id) !== String(label.id))
-          : [...previous.platform_labels, { id: String(label.id), name: label.name }],
+          : [
+              ...previous.platform_labels,
+              {
+                id: String(label.id),
+                name: label.name,
+                ...(label.group_id ? { group_id: label.group_id } : {}),
+                ...(label.group_name ? { group_name: label.group_name } : {}),
+              },
+            ],
       };
     });
+    setErrors((previous) => ({ ...previous, platform_labels: undefined }));
     setSubmitError(null);
   };
 
@@ -223,7 +268,7 @@ export default function BookFormPage() {
     if (form.platform_category_id && !base.some((item) => String(item.id) === String(form.platform_category_id))) {
       base.unshift({
         id: String(form.platform_category_id),
-        name: form.platform_category_name || `已保存分类（${form.platform_category_id}）`,
+        name: `${form.platform_category_name || `已保存分类（${form.platform_category_id}）`}（已失效，请重新选择）`,
       });
     }
     return base;
@@ -242,13 +287,40 @@ export default function BookFormPage() {
     [form.platform_labels],
   );
 
+  const labelUsages = useMemo(() => {
+    const usage = new Map<string, number>();
+    for (const label of form.platform_labels) {
+      const catalogItem = labels.find((item) => String(item.id) === String(label.id));
+      const groupId = String(catalogItem?.group_id ?? label.group_id ?? "");
+      if (groupId) usage.set(groupId, (usage.get(groupId) ?? 0) + 1);
+    }
+    return usage;
+  }, [form.platform_labels, labels]);
+
+  const labelGroups = useMemo(() => {
+    const groups = new Map<string, { id: string; name: string; max?: number; required: boolean; items: OptionItem[] }>();
+    for (const label of labelChoices) {
+      const id = String(label.group_id ?? label.group_name ?? "");
+      const current = groups.get(id) ?? {
+        id,
+        name: label.group_name || "其他标签",
+        max: label.max_count,
+        required: Boolean(label.required),
+        items: [],
+      };
+      current.items.push(label);
+      groups.set(id, current);
+    }
+    return Array.from(groups.values());
+  }, [labelChoices]);
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (saving) return;
     setSubmitAttempted(true);
     setSubmitError(null);
     setSubmitUnknown(false);
-    const nextErrors = validateBookForm(form);
+    const nextErrors = validateBookForm(form, labels, categories, optionsReady);
     setErrors(nextErrors);
     const firstError = FIELD_FOCUS_ORDER.find((item) => nextErrors[item.key]);
     if (firstError) {
@@ -824,26 +896,44 @@ export default function BookFormPage() {
 
                 {labelChoices.length > 0 && !optionsLoading && fanqieState !== "checking" ? (
                   <div className="label-options" role="group" aria-label="平台标签多选">
-                    {labelChoices.map((label) => {
-                      const selected = selectedLabelIds.has(String(label.id));
+                    {labelGroups.map((group) => {
+                      const used = labelUsages.get(group.id) ?? 0;
+                      const atLimit = typeof group.max === "number" && used >= group.max;
                       return (
-                        <button
-                          key={String(label.id)}
-                          type="button"
-                          className={`label-option ${selected ? "is-selected" : ""}`.trim()}
-                          aria-pressed={selected}
-                          onClick={() => toggleLabel(label)}
-                        >
-                          {selected ? <Check size={14} weight="bold" aria-hidden="true" /> : null}
-                          <span>{label.name}</span>
-                        </button>
+                        <section key={group.id || "other"} className="label-group" aria-label={`${group.name}标签`}>
+                          <div className="label-group-head">
+                            <span>{group.name}{group.required ? "（必选）" : ""}</span>
+                            <span>{typeof group.max === "number" ? `已选 ${used} / ${group.max}` : `已选 ${used} 个`}</span>
+                          </div>
+                          <div className="label-group-items">
+                            {group.items.map((label) => {
+                              const selected = selectedLabelIds.has(String(label.id));
+                              const disabled = !selected && atLimit;
+                              return (
+                                <button
+                                  key={String(label.id)}
+                                  type="button"
+                                  className={`label-option ${selected ? "is-selected" : ""}`.trim()}
+                                  aria-pressed={selected}
+                                  aria-label={`${group.name}：${label.name}${selected ? "（已选）" : ""}`}
+                                  title={disabled ? `「${group.name}」最多可选 ${group.max} 个，请先取消一个` : undefined}
+                                  disabled={disabled}
+                                  onClick={() => toggleLabel(label)}
+                                >
+                                  {selected ? <Check size={14} weight="bold" aria-hidden="true" /> : null}
+                                  <span>{label.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </section>
                       );
                     })}
                   </div>
                 ) : null}
                 {fanqieState === "configured" && optionsReady && labels.length > 0 ? (
                   <p className="field-hint">
-                    标签来自番茄平台接口。修改频向后已选标签会清空，请重新选择。
+                    标签来自番茄平台接口，每组都有平台规定的选择上限；达到上限后需先取消已选标签。修改频向后已选标签会清空，请重新选择。
                     {form.platform_labels.length > 0 ? ` 当前已选：${form.platform_labels.map((item) => item.name).join("、")}。` : ""}
                   </p>
                 ) : null}

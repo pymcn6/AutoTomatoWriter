@@ -113,7 +113,13 @@ def _mock_plan(total: int, title: str) -> dict[str, Any]:
                 "identity": "旧港修缮项目的资料整理员",
                 "appearance": "常穿深蓝色外套，随身带一本磨旧的笔记本。",
                 "personality": "谨慎、耐心，面对不公时很固执。",
-                "motivation": "查明父亲当年为何背下不属于自己的责任。",
+                "contradiction": "想为父亲洗清罪名，却害怕真相证明自己记错了事，连最后的归属也失去。",
+                "flaw": "习惯独自硬扛，不肯让人分担；越害怕连累别人，越会把关键线索攥在手里。",
+                "habit": "被追问到私事时先把纸页边角对齐，再把话题拐回手里的活计。",
+                "voice": "用词具体克制，对陌生人只答要点；对周行舟会先刺一句再给台阶，绝不直接说害怕。",
+                "boundary": "绝不拿无辜者的安全换父亲的清白；若真相反噬父亲，她仍会选择交出证据。",
+                "motivation": "在旧港改造动工前找到原始账册，替父亲洗清罪名并保住他留下的修船铺。",
+                "fear": "最怕证明父亲确实有罪，也怕自己当年的记忆出了错；因此对亲近的人也只报进展，不肯交出证据。",
                 "arc": "从回避冲突到主动追查，并学会接受他人的帮助。",
                 "relationships": "周行舟的旧识，两人因三年前的事件产生隔阂。",
                 "notes": "演示人物。",
@@ -124,7 +130,13 @@ def _mock_plan(total: int, title: str) -> dict[str, Any]:
                 "identity": "港务档案室临时管理员",
                 "appearance": "身形清瘦，总带着一把旧钥匙。",
                 "personality": "寡言，做事周全，容易把压力藏在心里。",
-                "motivation": "弥补三年前没能说出真相的遗憾。",
+                "contradiction": "想坦白并弥补，却认定坦白会让林见夏再次离开，于是把保护做得像另一场隐瞒。",
+                "flaw": "以“为你好”为名自作主张，凡事独自承担，结果让最需要知道的人最晚知道。",
+                "habit": "一说谎就反复摩挲那把旧钥匙，被逼近真相时反而把话说得更短。",
+                "voice": "对旁人客气得有距离，对林见夏用短句陈述事实，被追问时先沉默再转开；旧港行话只在放松时露出。",
+                "boundary": "不会拿同伴自保；一旦林见夏生命受威胁，他会破例公开所有秘密，哪怕因此失去她。",
+                "motivation": "赶在林见夏查到那页被撕掉的账目前，先找出能保她安全的证据，再亲口说出隐瞒。",
+                "fear": "最怕林见夏知道三年前是他先松了手，再次不信他；于是把保护做得像另一场隐瞒。",
                 "arc": "从独自承担到愿意把秘密交给同伴。",
                 "relationships": "林见夏的旧识，掌握她不知道的一部分线索。",
                 "notes": "演示人物。",
@@ -173,7 +185,7 @@ def mock_content(kind: str, context: dict[str, Any] | None = None) -> str:
             },
             ensure_ascii=False,
         )
-    if kind in {"expand", "repair"}:
+    if kind in {"expand", "repair", "polish"}:
         number = int(ctx.get("chapter_number", 1))
         minimum = int(ctx.get("minimum_words", 600))
         extra = max(12, min(90, minimum // 20 + 8))

@@ -1352,12 +1352,32 @@ pre {
 }
 
 .label-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  gap: 12px;
   max-height: 228px;
   padding: 4px 3px 6px;
   overflow-y: auto;
+}
+
+.label-group {
+  min-width: 0;
+}
+
+.label-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.label-group-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .label-option {

@@ -34,6 +34,8 @@ class PlatformLabelIn(BaseModel):
 
     id: str | int
     name: str = Field(default="", max_length=120)
+    group_id: str = Field(default="", max_length=80)
+    group_name: str = Field(default="", max_length=120)
 
     @field_validator("id")
     @classmethod

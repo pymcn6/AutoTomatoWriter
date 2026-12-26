@@ -238,10 +238,17 @@ def update_book(
             )
     fields["min_words_per_chapter"] = new_min
     if "platform_labels" in fields:
-        fields["platform_labels"] = [
-            {"id": str(item["id"]), "name": str(item.get("name", ""))}
-            for item in fields["platform_labels"]
-        ]
+        normalized_labels: list[dict[str, str]] = []
+        for item in fields["platform_labels"]:
+            label = {
+                "id": str(item["id"]),
+                "name": str(item.get("name", "")),
+            }
+            for key in ("group_id", "group_name"):
+                if item.get(key):
+                    label[key] = str(item[key])
+            normalized_labels.append(label)
+        fields["platform_labels"] = normalized_labels
     content_change = any(
         key in fields and getattr(book, key) != fields[key]
         for key in PLAN_INPUT_FIELDS

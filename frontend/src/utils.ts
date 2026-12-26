@@ -8,6 +8,7 @@ import type {
   JobStatus,
   ModelThinkingEffort,
   ModelWritePayload,
+  OptionItem,
   Provider,
   PublicationStatus,
   RoleKey,
@@ -156,6 +157,7 @@ const STAGE_LABELS: Record<string, string> = {
   draft: "章节初稿",
   review: "校验",
   repair: "扩写与修复",
+  polish: "自然叙事审校",
   summary: "生成摘要",
   publish: "发布章节",
   publishing: "发布章节",
@@ -415,7 +417,7 @@ export interface BookFormState {
   sign_pattern: SignPattern;
   platform_category_id: string;
   platform_category_name: string;
-  platform_labels: { id: string; name: string }[];
+  platform_labels: { id: string; name: string; group_id?: string; group_name?: string }[];
   platform_protagonist_1: string;
   platform_protagonist_2: string;
 }
@@ -507,7 +509,12 @@ const REQUIRED_STORY_FIELDS: { key: keyof BookFormState; label: string; max: num
   { key: "innovation", label: "创新点", max: 2000 },
 ];
 
-export function validateBookForm(form: BookFormState): BookFormErrors {
+export function validateBookForm(
+  form: BookFormState,
+  labelCatalog: OptionItem[] = [],
+  categoryCatalog: OptionItem[] = [],
+  platformCatalogReady = false,
+): BookFormErrors {
   const errors: BookFormErrors = {};
 
   const titleCount = countCharacters(form.title);
@@ -581,6 +588,12 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
     errors.category = "分类 ID 不能超过 60 个字符。";
   } else if (countCharacters(categoryName) > 120) {
     errors.category = "分类名称不能超过 120 个字符。";
+  } else if (
+    categoryId &&
+    (platformCatalogReady || categoryCatalog.length > 0) &&
+    !categoryCatalog.some((item) => String(item.id) === categoryId)
+  ) {
+    errors.category = "该分类已失效或不是当前频向的主分类，请重新从平台列表选择。";
   }
 
   if (form.platform_labels.length > 20) {
@@ -594,6 +607,47 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
     errors.platform_labels = "平台标签 ID 不能为空，且不能超过 80 个字符。";
   } else if (form.platform_labels.some((label) => countCharacters(String(label.name ?? "")) > 120)) {
     errors.platform_labels = "平台标签名称不能超过 120 个字符。";
+  } else if (platformCatalogReady || labelCatalog.length > 0) {
+    const catalogById = new Map(labelCatalog.map((item) => [String(item.id), item]));
+    const invalidLabel = form.platform_labels.find((label) => {
+      const catalogItem = catalogById.get(String(label.id));
+      const groupId = String(catalogItem?.group_id ?? "").trim();
+      const max = catalogItem?.max_count;
+      return !catalogItem || !groupId || typeof max !== "number" || !Number.isInteger(max) || max < 0;
+    });
+    if (invalidLabel) {
+      errors.platform_labels = `平台标签「${invalidLabel.name || invalidLabel.id}」已失效或缺少有效的分组限额，请取消后重新选择。`;
+    } else {
+      const groups = new Map<string, { name: string; count: number; max: number }>();
+      for (const label of form.platform_labels) {
+        const catalogItem = catalogById.get(String(label.id))!;
+        const groupId = String(catalogItem.group_id).trim();
+        const max = catalogItem.max_count!;
+        const current = groups.get(groupId) ?? {
+          name: catalogItem.group_name || groupId,
+          count: 0,
+          max,
+        };
+        current.count += 1;
+        groups.set(groupId, current);
+      }
+      const exceeded = Array.from(groups.values()).filter((group) => group.count > group.max);
+      if (exceeded.length > 0) {
+        errors.platform_labels = exceeded
+          .map((group) => `「${group.name}」最多选 ${group.max} 个，当前已选 ${group.count} 个`)
+          .join("；") + "。请取消超出上限的标签。";
+      } else {
+        const selectedGroups = new Set(
+          form.platform_labels.map((label) => String(catalogById.get(String(label.id))!.group_id ?? "")),
+        );
+        const requiredMissing = labelCatalog.find(
+          (item) => item.required && item.group_id && !selectedGroups.has(String(item.group_id)),
+        );
+        if (requiredMissing) {
+          errors.platform_labels = `请选择必选的平台标签分组：${requiredMissing.group_name || requiredMissing.group_id}。`;
+        }
+      }
+    }
   }
 
   const protagonist1Count = countCharacters(form.platform_protagonist_1);
@@ -631,7 +685,12 @@ export function buildBookPayload(form: BookFormState): BookWritePayload {
     platform_category_id: form.platform_category_id.trim(),
     platform_category_name: form.platform_category_name.trim(),
     platform_labels: form.platform_labels
-      .map((label) => ({ id: String(label.id).trim(), name: String(label.name).trim() }))
+      .map((label) => ({
+        id: String(label.id).trim(),
+        name: String(label.name).trim(),
+        ...(label.group_id ? { group_id: String(label.group_id).trim() } : {}),
+        ...(label.group_name ? { group_name: String(label.group_name).trim() } : {}),
+      }))
       .filter((label) => label.id || label.name),
     platform_protagonist_1: form.platform_protagonist_1.trim(),
     platform_protagonist_2: form.platform_protagonist_2.trim(),

@@ -23,15 +23,21 @@
 - `common_params`：每次请求都带的公共参数，当前有 `aid` 与 `app_name`。
 - `csrf_header`：CSRF 请求头名称。
 - `headers`：固定请求头。不能写 Cookie、Authorization、Host 或 Content-Length。
-- `routes`：接口名到方法、路径、查询参数的映射。路径必须以 `/api/author/` 开头。
-- `forms`：建书、建章、发布三个表单的字段映射和固定值。`fields` 的值是要发送的字段名；`fixed` 是固定表单内容。
+- `routes`：接口名到方法、路径、查询参数的映射。路径通常以 `/api/author/` 开头；只读分类、标签目录及 `routes.label_config`（`/app/node/config/list?config_key=serial_book_label_setting`）由代码精确放行，不能填写任意 `/app` 路径。
+- `forms`：建书、建章、发布三个表单的字段映射和固定值。`fields` 的值是要发送的字段名；`fixed` 是固定表单内容。建书表单的 `category`、`roles`（JSON 数组）、`label_list` 由服务从书的分类、主角和标签生成。
 - `extract`：从响应里找 id、列表、volume 名的候选路径，支持点号路径和数组下标。
-- `item_fields`：列表项的 id、名称字段别名。
+- `item_fields`：列表项的 id、名称字段别名。分类可用 `group_name` 识别主分类；标签的 `group_id`、`group_name` 用于关联 `label_config` 的实时上限与必选设置。
 - `child_list_keys`：响应里可嵌套列表的键名，用来展开分类或标签树。
+
+## 发布前的实时校验
+
+- 建书只持有一个主分类。服务端会读取当前频向的分类目录，校验提交的 ID 恰为一个现存主分类；逗号拼接、附属分类和已下架 ID 都在本地拒绝。手动填写只改变输入方式，不是校验豁免。
+- 标签以 `label_config` 中的分组为白名单与限额来源。分类目录中的标签若不属于当前配置会被过滤，不会展示或提交；配置为空、条目缺分组、上限非整数/为负、重复分组、必选却上限为零，会返回 `FANQIE_LABEL_CONFIG_INVALID`，不发出建书请求。必选组从完整配置推导，即使该组当前没有可展示的标签，也不能绕过。
+- 升级时若数据库里还是缺少 `label_config` 的旧内置规则，bootstrap 先按数据模型读取其 revision 比较，再整体安装新内置规则；不能用新代码的必填路由去校验待淘汰的旧规则。
 
 ## 常用调整位置
 
-- 分类或标签列表位置变了：改 `routes.categories`、`routes.labels` 或 `extract`。
+- 分类或标签列表位置变了：改 `routes.categories`、`routes.labels`、`routes.label_config` 或 `extract`。
 - 建书必填字段变了：改 `forms.create_book.fields`、`fixed`，必要时在 `FanqieService.create_book` 补字段。
 - 文章发布参数变了：改 `forms.publish_article.fixed` 或 `fields`；固定值只能放非敏感内容。
 - 平台风控要求新的浏览器请求头：改 `headers`，但不要在仓库里写账号 Cookie。

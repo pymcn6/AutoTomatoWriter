@@ -69,8 +69,9 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
                     "code": 0,
                     "data": {
                         "category_list": [
-                            {"category_id": 1, "name": "都市"},
-                            {"category_id": 2, "category_name": "悬疑"},
+                            {"category_id": 1, "name": "都市", "label": "主分类"},
+                            {"category_id": 2, "category_name": "悬疑", "label": "主分类"},
+                            {"category_id": 3, "name": "系统流", "label": "角色"},
                         ]
                     },
                 },
@@ -81,8 +82,19 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
                     "code": "0",
                     "data": {
                         "group_list": [
-                            {"label_list": [{"label_id": "11", "label_name": "逆袭"}]},
-                            {"label_list": [{"label_id": "12", "name": "成长"}]},
+                            {"label_list": [{"label_id": "11", "label_name": "逆袭", "group_id": "g1", "group_name": "爽文"}]},
+                            {"label_list": [{"label_id": "12", "name": "成长", "group_id": "g1", "group_name": "爽文"}]},
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {"name": "爽文", "group_id": "g1", "required": "1", "max_count": "2"}
                         ]
                     },
                 },
@@ -95,8 +107,8 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
         {"id": "2", "name": "悬疑"},
     ]
     assert await service.list_labels("1") == [
-        {"id": "11", "name": "逆袭"},
-        {"id": "12", "name": "成长"},
+        {"id": "11", "name": "逆袭", "group_id": "g1", "group_name": "爽文", "max_count": 2, "required": True},
+        {"id": "12", "name": "成长", "group_id": "g1", "group_name": "爽文", "max_count": 2, "required": True},
     ]
     first = recorder.requests[0]
     assert first.method == "GET"
@@ -109,6 +121,8 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
     assert first.headers["Origin"] == "https://fanqienovel.com"
     assert first.headers["Referer"].startswith("https://fanqienovel.com/")
     assert recorder.requests[1].url.path == "/app/book/label_list/v0/"
+    assert recorder.requests[2].url.path == "/app/node/config/list"
+    assert recorder.requests[2].url.params["config_key"] == "serial_book_label_setting"
 
 
 async def test_list_labels_accepts_flat_catalog_rows_and_returns_every_gender(settings):
@@ -119,21 +133,34 @@ async def test_list_labels_accepts_flat_catalog_rows_and_returns_every_gender(se
                 json={
                     "code": 0,
                     "data": [
-                        {"label_id": "11", "label_name": "逆袭", "gender": 1, "group_name": "爽文"},
-                        {"label_id": 12, "name": "成长", "gender": "1", "group_name": "成长"},
-                        {"label_id": "13", "label_name": "悬疑", "gender": 0, "group_name": "悬疑"},
-                        {"label_id": "14", "name": "古言", "gender": "0", "group_name": "古言"},
+                        {"label_id": "11", "label_name": "逆袭", "gender": 1, "group_id": "g1", "group_name": "爽文"},
+                        {"label_id": 12, "name": "成长", "gender": "1", "group_id": "g1", "group_name": "爽文"},
+                        {"label_id": "13", "label_name": "悬疑", "gender": 0, "group_id": "g2", "group_name": "悬疑"},
+                        {"label_id": "14", "name": "古言", "gender": "0", "group_id": "g2", "group_name": "悬疑"},
+                        {"label_id": "99", "name": "停用孤儿标签", "gender": "1", "group_id": "retired-group"},
                     ],
                 },
-            )
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {"name": "爽文", "group_id": "g1", "required": "0", "max_count": "4"},
+                            {"name": "悬疑", "group_id": "g2", "required": "1", "max_count": 2},
+                        ]
+                    },
+                },
+            ),
         ]
     )
     service = _service(settings, recorder)
     assert await service.list_labels("1") == [
-        {"id": "11", "name": "逆袭"},
-        {"id": "12", "name": "成长"},
-        {"id": "13", "name": "悬疑"},
-        {"id": "14", "name": "古言"},
+        {"id": "11", "name": "逆袭", "group_id": "g1", "group_name": "爽文", "max_count": 4, "required": False},
+        {"id": "12", "name": "成长", "group_id": "g1", "group_name": "爽文", "max_count": 4, "required": False},
+        {"id": "13", "name": "悬疑", "group_id": "g2", "group_name": "悬疑", "max_count": 2, "required": True},
+        {"id": "14", "name": "古言", "group_id": "g2", "group_name": "悬疑", "max_count": 2, "required": True},
     ]
     request = recorder.requests[0]
     assert request.method == "GET"
@@ -147,7 +174,44 @@ async def test_list_labels_accepts_flat_catalog_rows_and_returns_every_gender(se
 
 
 async def test_create_book_uses_mapped_form_and_never_logs_secret(settings):
-    recorder = Recorder([httpx.Response(200, json={"code": 0, "data": {"book_id": 778899}})])
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "category_list": [
+                            {"category_id": 23, "name": "都市", "label": "主分类"}
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {"label_id": 11, "name": "逆袭", "group_id": 91, "group_name": "情节"},
+                        {"label_id": 12, "name": "成长", "group_id": 92, "group_name": "世界观"},
+                    ],
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {"name": "情节", "group_id": 91, "required": "0", "max_count": "4"},
+                            {"name": "世界观", "group_id": 92, "required": "0", "max_count": "1"},
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(200, json={"code": 0, "data": {"book_id": 778899}}),
+        ]
+    )
     service = _service(settings, recorder)
     book_id = await service.create_book(
         book_name="吞星者的账本",
@@ -160,20 +224,225 @@ async def test_create_book_uses_mapped_form_and_never_logs_secret(settings):
         sign_pattern="1",
     )
     assert book_id == "778899"
-    request = recorder.requests[0]
+    assert [request.url.path for request in recorder.requests] == [
+        "/app/book/category_list/v0/",
+        "/app/book/label_list/v0/",
+        "/app/node/config/list",
+        "/api/author/book/create/v0/",
+    ]
+    request = recorder.requests[3]
     assert request.method == "POST"
     assert request.url.path == "/api/author/book/create/v0/"
     assert request.headers["Content-Type"].startswith("application/x-www-form-urlencoded")
-    form = recorder.forms[0]
+    form = recorder.forms[3]
     assert form["book_name"] == ["吞星者的账本"]
-    assert form["label_id_list"] == ["11,12"]
-    assert form["protagonist_name_1"] == ["林舟"]
-    assert form["protagonist_name_2"] == ["苏夏"]
-    assert form["original_type"] == ["1"]
+    assert form["gender"] == ["1"]
+    assert form["abstract"] == ["这是一段测试简介。" * 8]
+    assert form["category"] == ["23"]
+    assert form["roles"] == ['["林舟","苏夏"]']
+    assert form["thumb_uri"] == ["novel-static/7107d91219967759d105674fa8393923"]
+    assert form["activity_id"] == ["0"]
+    assert form["is_self_pic"] == ["0"]
+    assert form["label_list"] == ["11,12"]
     assert form["sign_pattern"] == ["1"]
     assert form["aid"] == ["2503"]
     assert form["app_name"] == ["muye_novel"]
+    assert not {"original_type", "category_id", "label_id_list", "protagonist_name_1"} & set(form)
     assert request.url.params["aid"] == "2503"
+
+
+async def test_create_book_rejects_live_label_limit_before_any_write(settings):
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "category_list": [
+                            {"category_id": 23, "name": "都市", "label": "主分类"}
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {"label_id": "11", "name": "逆袭", "group_id": "91", "group_name": "情节"},
+                        {"label_id": "12", "name": "成长", "group_id": "91", "group_name": "情节"},
+                    ],
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"name": "情节", "group_id": "91", "required": "0", "max_count": "1"}]
+                    },
+                },
+            ),
+        ]
+    )
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.create_book(
+            book_name="标签超限测试",
+            gender="1",
+            abstract="这是一段测试简介。" * 8,
+            category_id="23",
+            label_ids=["11", "12"],
+            protagonist_1="林舟",
+            protagonist_2="",
+            sign_pattern="0",
+        )
+    assert caught.value.code == "FANQIE_LABEL_LIMIT_EXCEEDED"
+    assert "情节" in caught.value.message and "1" in caught.value.message and "2" in caught.value.message
+    assert [request.method for request in recorder.requests] == ["GET", "GET", "GET"]
+
+
+@pytest.mark.parametrize("category_id", ["99", "23,99", "23 99"])
+async def test_create_book_rejects_non_primary_or_composite_category_before_writes(
+    settings, category_id: str
+) -> None:
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "category_list": [
+                            {"category_id": 23, "name": "都市", "label": "主分类"},
+                            {"category_id": 99, "name": "脑洞", "label": "主题"},
+                        ]
+                    },
+                },
+            )
+        ]
+    )
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.create_book(
+            book_name="分类校验测试",
+            gender="1",
+            abstract="这是一段测试简介。" * 8,
+            category_id=category_id,
+            label_ids=[],
+            protagonist_1="林舟",
+            protagonist_2="",
+            sign_pattern="0",
+        )
+    assert caught.value.code == "FANQIE_CATEGORY_INVALID"
+    assert "主分类" in caught.value.message and "重新选择" in caught.value.message
+    assert [request.url.path for request in recorder.requests] == ["/app/book/category_list/v0/"]
+
+
+@pytest.mark.parametrize(
+    "config_data",
+    [
+        {"list": []},
+        {"list": [{"name": "情节", "group_id": "91", "required": "0", "max_count": None}]},
+        {"list": [{"name": "情节", "group_id": "91", "required": "0", "max_count": "-1"}]},
+        {
+            "list": [
+                {"name": "情节", "group_id": "91", "required": "0", "max_count": "1"},
+                {"name": "另一组", "group_id": "91", "required": "0", "max_count": "2"},
+            ]
+        },
+        {"list": [{"name": "必选但不可选", "group_id": "91", "required": "1", "max_count": 0}]},
+    ],
+)
+async def test_create_book_rejects_incomplete_label_config_without_writing(
+    settings, config_data
+) -> None:
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "category_list": [
+                            {"category_id": 23, "name": "都市", "label": "主分类"}
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {"label_id": "11", "name": "逆袭", "group_id": "91", "group_name": "情节"}
+                    ],
+                },
+            ),
+            httpx.Response(200, json={"code": 0, "data": config_data}),
+        ]
+    )
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.create_book(
+            book_name="配置异常测试",
+            gender="1",
+            abstract="这是一段测试简介。" * 8,
+            category_id="23",
+            label_ids=["11"],
+            protagonist_1="林舟",
+            protagonist_2="",
+            sign_pattern="0",
+        )
+    assert caught.value.code == "FANQIE_LABEL_CONFIG_INVALID"
+    assert "未发出建书请求" in caught.value.message
+    assert [request.method for request in recorder.requests] == ["GET", "GET", "GET"]
+
+
+async def test_create_book_requires_configured_group_even_when_catalog_has_no_labels(settings):
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "category_list": [
+                            {"category_id": 23, "name": "都市", "label": "主分类"}
+                        ]
+                    },
+                },
+            ),
+            httpx.Response(200, json={"code": 0, "data": []}),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {"name": "情节", "group_id": "91", "required": "1", "max_count": "2"}
+                        ]
+                    },
+                },
+            ),
+        ]
+    )
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.create_book(
+            book_name="必选分组测试",
+            gender="1",
+            abstract="这是一段测试简介。" * 8,
+            category_id="23",
+            label_ids=[],
+            protagonist_1="林舟",
+            protagonist_2="",
+            sign_pattern="0",
+        )
+    assert caught.value.code == "FANQIE_LABEL_REQUIRED"
+    assert "情节" in caught.value.message
+    assert [request.method for request in recorder.requests] == ["GET", "GET", "GET"]
 
 
 async def test_create_article_and_publish_article(settings):
@@ -207,6 +476,7 @@ async def test_create_article_and_publish_article(settings):
     assert sent_id == "9001"
     assert recorder.requests[0].url.path == "/api/author/article/new_article/v0/"
     assert recorder.forms[0]["book_id"] == ["778899"]
+    assert recorder.forms[0]["need_reuse"] == ["1"]
     publish_form = recorder.forms[1]
     assert recorder.requests[1].url.path == "/api/author/publish_article/v0/"
     assert publish_form["title"] == ["第1章 星火初现"]
@@ -214,6 +484,7 @@ async def test_create_article_and_publish_article(settings):
     assert publish_form["item_id"] == ["9001"]
     assert publish_form["publish_status"] == ["1"]
     assert publish_form["timer_status"] == ["0"]
+    assert publish_form["timer_time"] == [""]
     assert publish_form["has_chapter_ad"] == ["false"]
 
 
