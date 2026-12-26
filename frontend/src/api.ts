@@ -490,10 +490,16 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   let response: Response;
   try {
     response = await send();
-    // 部分反向代理刚重连时会把写请求返回成 HTML 404。请求没有到应用，稍后重放一次。
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-    if (method !== "GET" && response.status === 404 && contentType.includes("text/html")) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+    // 部分反向代理在空闲或重连后会把写请求返回成 HTML 404。请求没有到应用，退避重放。
+    let proxyRetries = 0;
+    while (
+      method !== "GET" &&
+      response.status === 404 &&
+      (response.headers.get("content-type")?.toLowerCase() ?? "").includes("text/html") &&
+      proxyRetries < 3
+    ) {
+      proxyRetries += 1;
+      await new Promise((resolve) => setTimeout(resolve, 350 * proxyRetries));
       response = await send();
     }
   } catch (error) {
