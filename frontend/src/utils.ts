@@ -186,12 +186,26 @@ export const PROVIDER_LABELS: Record<Provider, string> = {
   deepseek: "DeepSeek",
   openrouter: "OpenRouter",
   siliconflow: "硅基流动",
+  xiaomi: "小米 MiMo（Token Plan）",
   custom: "OpenAI 兼容（自定义）",
   mock: "模拟模型",
 };
 
 export const providerLabel = (provider: Provider | string | null | undefined) =>
   (provider && PROVIDER_LABELS[provider as Provider]) || provider || "未知服务";
+
+export function isXiaomiEndpoint(
+  provider: Provider | string | null | undefined,
+  baseUrl: string | null | undefined,
+): boolean {
+  if (provider === "xiaomi") return true;
+  try {
+    const host = new URL(baseUrl ?? "").hostname.toLowerCase();
+    return host === "xiaomimimo.com" || host.endsWith(".xiaomimimo.com");
+  } catch {
+    return false;
+  }
+}
 
 export const THINKING_EFFORT_LABELS: Record<ModelThinkingEffort | RouteThinkingEffort, string> = {
   phase: "按阶段自动",
@@ -261,6 +275,13 @@ export const PROVIDER_PRESETS: Record<Provider, ProviderPreset> = {
     modelPlaceholder: "例如：deepseek-ai/DeepSeek-V3",
     needsKey: true,
   },
+  xiaomi: {
+    label: "小米 MiMo（Token Plan）",
+    baseUrl: "https://token-plan-cn.xiaomimimo.com/v1",
+    baseUrlPlaceholder: "https://token-plan-cn.xiaomimimo.com/v1",
+    modelPlaceholder: "例如：mimo-v2.6-flash",
+    needsKey: true,
+  },
   custom: {
     label: "OpenAI 兼容（自定义）",
     baseUrl: "",
@@ -277,7 +298,7 @@ export const PROVIDER_PRESETS: Record<Provider, ProviderPreset> = {
   },
 };
 
-export const PROVIDER_ORDER: Provider[] = ["openai", "deepseek", "openrouter", "siliconflow", "custom", "mock"];
+export const PROVIDER_ORDER: Provider[] = ["openai", "deepseek", "openrouter", "siliconflow", "xiaomi", "custom", "mock"];
 
 export interface RoleDef {
   key: RoleKey;

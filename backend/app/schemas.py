@@ -143,7 +143,7 @@ class ModelCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 
     name: str = Field(min_length=1, max_length=80)
-    provider: Literal["openai", "deepseek", "openrouter", "siliconflow", "custom", "mock"] = "custom"
+    provider: Literal["openai", "deepseek", "openrouter", "siliconflow", "xiaomi", "custom", "mock"] = "custom"
     base_url: str = Field(default="", max_length=500)
     model_name: str = Field(default="", max_length=200)
     api_key: str | None = Field(default=None, max_length=4000)
@@ -165,7 +165,7 @@ class ModelUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    provider: Literal["openai", "deepseek", "openrouter", "siliconflow", "custom", "mock"] | None = None
+    provider: Literal["openai", "deepseek", "openrouter", "siliconflow", "xiaomi", "custom", "mock"] | None = None
     base_url: str | None = Field(default=None, max_length=500)
     model_name: str | None = Field(default=None, max_length=200)
     api_key: str | None = Field(default=None, max_length=4000)

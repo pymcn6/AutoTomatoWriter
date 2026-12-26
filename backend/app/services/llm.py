@@ -18,6 +18,9 @@ from .model_security import BoundModelKeyBox, ModelKeyError, validate_model_base
 from .mock_llm import mock_content
 
 
+MIN_REQUEST_TIMEOUT_SECONDS = 5.0
+
+
 @dataclass
 class LLMResult:
     text: str
@@ -96,6 +99,17 @@ def chat_completions_url(base_url: str) -> str:
     except ValueError as exc:
         raise ServiceError("MODEL_BASE_URL", str(exc)) from exc
     return url
+
+
+def is_xiaomi_endpoint(model: LLMModel) -> bool:
+    """识别小米 MiMo，包括升级前以 custom 保存的 Token Plan 配置。"""
+    if (model.provider or "").lower() == "xiaomi":
+        return True
+    try:
+        host = (urlsplit(model.base_url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "xiaomimimo.com" or host.endswith(".xiaomimimo.com")
 
 
 def _response_text(payload: dict[str, Any]) -> tuple[str, str | None]:
@@ -202,8 +216,9 @@ class LLMService:
         """调用指定模型，并把路由或模型配置的思考挡位转换为请求参数。
 
         低层调用方仍可显式传 thinking / reasoning_effort；未传时使用模型默认挡位。
-        phase 保持内置分阶段策略，off 关闭思考，其余值作为 reasoning_effort 发送。
-        不支持这些可选字段的网关会由 _post_with_compat 在 400 时自动降级。
+        小米 MiMo 只使用文档中的 thinking 开关和 max_completion_tokens：按阶段
+        自动时正文等非推理阶段关闭思考，显式非 off 挡位均开启思考。其他模型的
+        phase 保持原有分阶段策略，不支持可选字段的网关由 _post_with_compat 降级。
         """
         if model.provider == "mock":
             return LLMResult(
@@ -246,35 +261,44 @@ class LLMService:
                 "LLM_KEY_MISSING",
                 f"模型「{model.name}」缺少 API Key，请在模型设置中补充。",
             )
+        xiaomi = is_xiaomi_endpoint(model)
         payload: dict[str, Any] = {
             "model": model.model_name,
             "messages": messages,
             "temperature": model.temperature,
-            "max_tokens": max_tokens or model.max_output_tokens,
         }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        if explicit_gear:
-            # 显式挡位：DeepSeek/自定义网关用 thinking 开关，其余 OpenAI 兼容接口用
-            # reasoning_effort；custom 同时携带两种形式，网关拒绝其一时由兼容回退处理。
-            if model.provider in {"deepseek", "custom"}:
-                payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-            if reasoning_effort:
-                payload["reasoning_effort"] = reasoning_effort
-            elif thinking is False and model.provider != "deepseek":
-                payload["reasoning_effort"] = "none"
-        elif model.provider == "deepseek":
-            # “按阶段自动”沿用旧行为：这些可选字段只发给 DeepSeek 官方接口。
-            if thinking is not None:
-                payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-            if reasoning_effort:
-                payload["reasoning_effort"] = reasoning_effort
+        if xiaomi:
+            # MiMo 仅支持 thinking.type 开关，不识别 OpenAI 的多档 reasoning_effort；
+            # 不发送被网关忽略的档位、max_tokens 别名或 json_object 响应格式。
+            payload["max_completion_tokens"] = max_tokens or model.max_output_tokens
+            payload["thinking"] = {
+                "type": "enabled" if (thinking is True or reasoning_effort) else "disabled"
+            }
+        else:
+            payload["max_tokens"] = max_tokens or model.max_output_tokens
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            if explicit_gear:
+                # 显式挡位：DeepSeek/自定义网关用 thinking 开关，其余 OpenAI 兼容接口用
+                # reasoning_effort；custom 同时携带两种形式，网关拒绝其一时由兼容回退处理。
+                if model.provider in {"deepseek", "custom"}:
+                    payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+                if reasoning_effort:
+                    payload["reasoning_effort"] = reasoning_effort
+                elif thinking is False and model.provider != "deepseek":
+                    payload["reasoning_effort"] = "none"
+            elif model.provider == "deepseek":
+                # “按阶段自动”沿用旧行为：这些可选字段只发给 DeepSeek 官方接口。
+                if thinking is not None:
+                    payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+                if reasoning_effort:
+                    payload["reasoning_effort"] = reasoning_effort
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        timeout = max(5.0, float(model.timeout_seconds))
+        timeout = max(MIN_REQUEST_TIMEOUT_SECONDS, float(model.timeout_seconds))
         last_error: ServiceError | None = None
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
@@ -283,8 +307,13 @@ class LLMService:
         ) as client:
             for attempt in range(self.tries):
                 try:
-                    response = await self._post_with_compat(client, url, headers, payload)
-                except httpx.TimeoutException:
+                    # httpx 的 read timeout 会在收到任意字节后重置；服务端缓慢滴流时
+                    # 单次调用仍可能远超配置。这里额外给整个请求（含 400 兼容重试）设硬上限。
+                    response = await asyncio.wait_for(
+                        self._post_with_compat(client, url, headers, payload),
+                        timeout=timeout,
+                    )
+                except (asyncio.TimeoutError, httpx.TimeoutException):
                     last_error = ServiceError(
                         "LLM_TIMEOUT",
                         f"模型「{model.name}」响应超时（{int(timeout)} 秒）。",

@@ -28,7 +28,7 @@ export type PublicationStatus =
 
 export type Audience = "male" | "female";
 export type SignPattern = "1" | "0";
-export type Provider = "openai" | "deepseek" | "openrouter" | "siliconflow" | "custom" | "mock";
+export type Provider = "openai" | "deepseek" | "openrouter" | "siliconflow" | "xiaomi" | "custom" | "mock";
 export type RoleKey = "planner" | "writer" | "repair" | "summary" | "calendar";
 export type ThinkingEffort = "off" | "low" | "medium" | "high" | "max";
 export type ModelThinkingEffort = "phase" | ThinkingEffort;

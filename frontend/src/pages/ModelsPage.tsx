@@ -50,6 +50,7 @@ import {
   buildModelPayload,
   formatDateTime,
   formatNumber,
+  isXiaomiEndpoint,
   providerLabel,
   roleLabel,
   thinkingEffortLabel,
@@ -185,6 +186,7 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
   const errors: ModelFormErrors = validateModelForm(form, context);
   const preset = PROVIDER_PRESETS[form.provider];
   const isMock = form.provider === "mock";
+  const isXiaomi = isXiaomiEndpoint(form.provider, form.base_url);
   const providerChanged = Boolean(isEdit && model && model.provider !== form.provider);
   const baseUrlChanged = Boolean(
     isEdit &&
@@ -503,10 +505,12 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
           <Field
             label="思考程度（默认挡位）"
             htmlFor="model-thinking_effort"
-            hint={
-              isMock
-                ? "模拟模型不调用外部接口，不会发送思考参数。"
-                : "按阶段自动：蓝图用低思考、分章提纲关闭思考，其余调用跟随接口默认值。显式选择挡位后，规划、写作、扩写、摘要和日历默认都用该挡位；还可在下方角色路由中为每个条目单独覆盖。实际效果取决于模型与网关是否支持思考参数。"
+              hint={
+                isMock
+                  ? "模拟模型不调用外部接口，不会发送思考参数。"
+                  : isXiaomi
+                    ? "小米 MiMo 只支持开启或关闭思考，不区分低/中/高/最大挡位。按阶段自动（默认）：蓝图开启思考，分章提纲、正文初稿、扩写、摘要等关闭，推荐正文使用；选“关闭”即关闭，选其他任一显式挡位则统一开启（无法调节深度）。"
+                  : "按阶段自动：蓝图用低思考、分章提纲关闭思考，其余调用跟随接口默认值。显式选择挡位后，规划、写作、扩写、摘要和日历默认都用该挡位；还可在下方角色路由中为每个条目单独覆盖。实际效果取决于模型与网关是否支持思考参数。"
             }
           >
             <select
@@ -519,7 +523,9 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
             >
               {MODEL_THINKING_OPTIONS.map((option) => (
                 <option key={option.value} value={option.value}>
-                  {option.label}
+                  {isXiaomi && !["phase", "off"].includes(option.value)
+                    ? `${option.label}（MiMo 仅开启思考）`
+                    : option.label}
                 </option>
               ))}
             </select>

@@ -38,6 +38,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "deepseek": {"label": "DeepSeek", "base_url": "https://api.deepseek.com/v1"},
     "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1"},
     "siliconflow": {"label": "硅基流动", "base_url": "https://api.siliconflow.cn/v1"},
+    "xiaomi": {"label": "小米 MiMo（Token Plan）", "base_url": "https://token-plan-cn.xiaomimimo.com/v1"},
     "custom": {"label": "OpenAI 兼容", "base_url": ""},
     "mock": {"label": "模拟模型", "base_url": "mock://local"},
 }

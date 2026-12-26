@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -19,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.db as db_module
+import app.services.llm as llm_module
 from app.bootstrap import initial_code_path
 from app.config import Settings
 from app.db import Base, init_db
@@ -74,6 +76,7 @@ def _model_row(settings: Settings, model_id: int, provider: str, thinking_effort
         "openai": "https://api.openai.com/v1",
         "openrouter": "https://openrouter.ai/api/v1",
         "siliconflow": "https://api.siliconflow.cn/v1",
+        "xiaomi": "https://token-plan-cn.xiaomimimo.com/v1",
         "custom": "https://api.example.com/v1",
     }[provider]
     return LLMModel(
@@ -433,6 +436,115 @@ def test_phase_strategy_does_not_change_other_provider_payloads(
     payload = json.loads(calls[0].content)
     assert "thinking" not in payload
     assert "reasoning_effort" not in payload
+
+
+def test_xiaomi_provider_can_be_created_through_model_api(
+    client: TestClient, settings: Settings
+) -> None:
+    _login(client, settings)
+    created = _create_model(
+        client,
+        "小米 MiMo",
+        provider="xiaomi",
+        base_url="https://token-plan-cn.xiaomimimo.com/v1",
+        model_name="mimo-v2.6-flash",
+    )
+    assert created["provider"] == "xiaomi"
+    assert created["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
+    assert created["thinking_effort"] == "phase"
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url", "gear", "phase_thinking", "phase_effort", "expected_type"),
+    [
+        ("xiaomi", None, "phase", None, None, "disabled"),
+        ("xiaomi", None, "phase", True, "low", "enabled"),
+        ("xiaomi", None, "phase", False, None, "disabled"),
+        ("xiaomi", None, "low", None, None, "enabled"),
+        ("xiaomi", None, "max", None, None, "enabled"),
+        ("xiaomi", None, "off", None, None, "disabled"),
+        # 升级前的 custom 行不改 provider（否则 AAD 密钥失效），仍按域名适配。
+        (
+            "custom",
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            "phase",
+            True,
+            "low",
+            "enabled",
+        ),
+        ("custom", "https://token-plan-cn.xiaomimimo.com/v1", "off", None, None, "disabled"),
+    ],
+)
+def test_xiaomi_payload_uses_documented_thinking_switch_only(
+    settings: Settings,
+    provider: str,
+    base_url: str | None,
+    gear: str,
+    phase_thinking: bool | None,
+    phase_effort: str | None,
+    expected_type: str,
+) -> None:
+    calls: list[httpx.Request] = []
+    service = _recording_service(settings, calls)
+    model = _model_row(settings, 17, provider, gear)
+    if base_url:
+        model.base_url = base_url
+
+    result = asyncio.run(
+        service.complete_with_model(
+            model,
+            MESSAGES,
+            max_tokens=64,
+            thinking=phase_thinking,
+            reasoning_effort=phase_effort,
+        )
+    )
+
+    assert result.text == "ok"
+    assert len(calls) == 1
+    payload = json.loads(calls[0].content)
+    assert payload["thinking"] == {"type": expected_type}
+    assert payload["max_completion_tokens"] == 64
+    for unsupported in ("reasoning_effort", "max_tokens", "response_format"):
+        assert unsupported not in payload
+
+
+class _TrickleByteStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> Any:
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            yield b" "
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_slow_trickle_response_is_aborted_at_total_request_timeout(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每个分片都未超过 read timeout，也不能让整个请求越过配置的墙钟上限。"""
+    calls: list[httpx.Request] = []
+    monkeypatch.setattr(llm_module, "MIN_REQUEST_TIMEOUT_SECONDS", 0.05)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=_TrickleByteStream(),
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _model_row(settings, 18, "xiaomi", "phase")
+    model.timeout_seconds = 0.05
+    started = time.monotonic()
+    with pytest.raises(ServiceError) as caught:
+        asyncio.run(asyncio.wait_for(service.complete_with_model(model, MESSAGES), timeout=2))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.code == "LLM_TIMEOUT"
+    assert len(calls) == 1
+    assert elapsed < 0.5
 
 
 class _RecordingLLM:

@@ -104,6 +104,9 @@ def test_draft_and_revision_prompts_carry_character_and_natural_prose_rules() ->
     writer_prompt = _text(writer_messages(*common, SETTINGS))
     for label in ("人物驱动规则", "自然叙事与修订规则", "性格藏在选择里", "对白要做事，潜台词要有条件"):
         assert label in writer_prompt
+    assert "请以约 1500 字为写作目标" in writer_prompt
+    assert "不要卡着 1200 字的底线收尾" in writer_prompt
+    assert "若只达到下限但情节已经很完整" not in writer_prompt
     for key in ('"fear":', '"habit":', '"voice":', '"boundary":'):
         assert key in writer_prompt
 
