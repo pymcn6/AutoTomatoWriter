@@ -9,7 +9,8 @@ services:
     container_name: autotomato-writer
     restart: unless-stopped
     ports:
-      - "${ATW_BIND_ADDR:-0.0.0.0}:${ATW_PORT:-18080}:8000"
+      # 默认只监听宿主机回环地址；公网访问应通过 HTTPS 反向代理，而不是直接公开本端口。
+      - "${ATW_BIND_ADDR:-127.0.0.1}:${ATW_PORT:-18080}:8000"
     environment:
       ATW_DATA_DIR: /data
       ATW_DATABASE_URL: sqlite:////data/autotomato.db
@@ -18,9 +19,14 @@ services:
       ATW_BUNDLED_RULES_PATH: /app/rules/fanqie.json
       ATW_NODE_BINARY: /usr/local/bin/node
       ATW_RULE_FEED_URL: "${ATW_RULE_FEED_URL:-https://cdn.jsdelivr.net/gh/pymcn6/AutoTomatoWriter@main/rules/fanqie.json}"
-      ATW_RULE_REFRESH_HOURS: "${ATW_RULE_REFRESH_HOURS:-24}"
+      # 默认关闭从可变 main/CDN 源自动拉取规则；显式设为正数小时数才会定时更新。
+      ATW_RULE_REFRESH_HOURS: "${ATW_RULE_REFRESH_HOURS:-0}"
       ATW_WORKER_ENABLED: "${ATW_WORKER_ENABLED:-true}"
-      ATW_COOKIE_SECURE: "${ATW_COOKIE_SECURE:-false}"
+      # 默认只经 HTTPS 发送会话 Cookie；本地纯 HTTP 调试才显式设为 false。
+      ATW_COOKIE_SECURE: "${ATW_COOKIE_SECURE:-true}"
+      # 可信反向代理的逗号分隔 IP/CIDR；留空表示不信任 X-Forwarded-For。
+      ATW_TRUSTED_PROXIES: "${ATW_TRUSTED_PROXIES:-}"
+      ATW_MAX_REQUEST_BYTES: "${ATW_MAX_REQUEST_BYTES:-1048576}"
       ATW_SESSION_DAYS: "${ATW_SESSION_DAYS:-7}"
       TZ: "${TZ:-Asia/Shanghai}"
     volumes:

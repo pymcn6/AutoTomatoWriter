@@ -7,6 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .constants import PROVIDER_PRESETS, ROLE_ORDER
 
 
+# 前端用 number 输入章节与字数，超过 JS 安全整数范围会在保存时静默失真。
+# 这是可精确存储的技术边界，不再对作品篇幅设置业务上限。
+MAX_SAFE_INTEGER = 9_007_199_254_740_991
+
+
 class LoginRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 
@@ -50,9 +55,9 @@ class BookInput(BaseModel):
     main_conflict: str = Field(min_length=2, max_length=4000)
     innovation: str = Field(min_length=2, max_length=2000)
     extra_notes: str = Field(default="", max_length=8000)
-    total_chapters: int = Field(default=30, ge=5, le=200)
-    min_words_per_chapter: int = Field(default=0, ge=0, le=10000)
-    target_words_per_chapter: int = Field(default=2000, ge=1500, le=10000)
+    total_chapters: int = Field(default=30, ge=1, le=MAX_SAFE_INTEGER)
+    min_words_per_chapter: int = Field(default=0, ge=0, le=MAX_SAFE_INTEGER)
+    target_words_per_chapter: int = Field(default=2000, ge=1, le=MAX_SAFE_INTEGER)
     auto_publish: bool = True
     pause_after_planning: bool = False
     sign_pattern: Literal["1", "0"] = "1"
@@ -65,10 +70,10 @@ class BookInput(BaseModel):
     @model_validator(mode="after")
     def _check_min_words(self) -> "BookInput":
         value = self.min_words_per_chapter
-        if value != 0 and (value < 1000 or value > self.target_words_per_chapter):
+        if value != 0 and value > self.target_words_per_chapter:
             raise ValueError(
                 "每章最低字数必须为 0（按目标字数的 80% 自动计算），"
-                "或在 1000 到每章目标字数之间。"
+                "或不能高于每章目标字数。"
             )
         return self
 
@@ -88,9 +93,9 @@ class BookUpdate(BaseModel):
     main_conflict: str | None = Field(default=None, min_length=2, max_length=4000)
     innovation: str | None = Field(default=None, min_length=2, max_length=2000)
     extra_notes: str | None = Field(default=None, max_length=8000)
-    total_chapters: int | None = Field(default=None, ge=5, le=200)
-    min_words_per_chapter: int | None = Field(default=None, ge=0, le=10000)
-    target_words_per_chapter: int | None = Field(default=None, ge=1500, le=10000)
+    total_chapters: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER)
+    min_words_per_chapter: int | None = Field(default=None, ge=0, le=MAX_SAFE_INTEGER)
+    target_words_per_chapter: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER)
     auto_publish: bool | None = None
     pause_after_planning: bool | None = None
     sign_pattern: Literal["1", "0"] | None = None
@@ -104,7 +109,7 @@ class BookUpdate(BaseModel):
 class PublishBookRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    chapter_numbers: list[int] | None = Field(default=None, max_length=500)
+    chapter_numbers: list[int] | None = None
 
     @field_validator("chapter_numbers")
     @classmethod
@@ -114,7 +119,7 @@ class PublishBookRequest(BaseModel):
         seen: set[int] = set()
         result: list[int] = []
         for number in value:
-            if number < 1 or number > 100000:
+            if number < 1 or number > MAX_SAFE_INTEGER:
                 raise ValueError("章节序号必须为正整数。")
             if number not in seen:
                 seen.add(number)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
@@ -13,6 +13,7 @@ from ..config import Settings
 from ..errors import ServiceError
 from ..models import LLMModel, RoleRoute
 from ..security import SecretBox
+from .model_security import BoundModelKeyBox, ModelKeyError, validate_model_base_url
 from .mock_llm import mock_content
 
 
@@ -51,14 +52,22 @@ def chat_completions_url(base_url: str) -> str:
     value = (base_url or "").strip().rstrip("/")
     if not value:
         raise ServiceError("MODEL_BASE_URL", "模型 Base URL 不能为空。")
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ServiceError("MODEL_BASE_URL", "模型 Base URL 必须是 http(s) 地址。")
+    try:
+        validate_model_base_url(value)
+    except ValueError as exc:
+        raise ServiceError("MODEL_BASE_URL", str(exc)) from exc
+    parsed = urlsplit(value)
     if value.endswith("/chat/completions"):
-        return value
-    if parsed.path in {"", "/"}:
-        return value + "/v1/chat/completions"
-    return value + "/chat/completions"
+        url = value
+    elif parsed.path in {"", "/"}:
+        url = value + "/v1/chat/completions"
+    else:
+        url = value + "/chat/completions"
+    try:
+        validate_model_base_url(url)
+    except ValueError as exc:
+        raise ServiceError("MODEL_BASE_URL", str(exc)) from exc
+    return url
 
 
 def _response_text(payload: dict[str, Any]) -> tuple[str, str | None]:
@@ -121,6 +130,7 @@ class LLMService:
         self.sleep = sleep
         self.tries = tries
         self.secret_box = SecretBox(settings.master_key_path)
+        self.model_key_box = BoundModelKeyBox(settings.master_key_path)
 
     async def complete_for_role(
         self,
@@ -159,13 +169,26 @@ class LLMService:
                 model_name=model.model_name,
                 provider=model.provider,
             )
-        api_key = self.secret_box.decrypt(model.api_key_encrypted)
+        # M-04：先校验地址策略并构造实际请求 URL，再解密 API Key；
+        # 任何不安全地址都不会触发旧密钥解密或外发。
+        url = chat_completions_url(model.base_url or "")
+        try:
+            api_key = self.model_key_box.decrypt(
+                model.api_key_encrypted,
+                model_id=model.id,
+                provider=model.provider,
+                base_url=model.base_url or "",
+            )
+        except ModelKeyError as exc:
+            raise ServiceError(
+                "LLM_KEY_INVALID",
+                f"模型「{model.name}」的 API Key 无法解密：{exc}",
+            ) from exc
         if not api_key:
             raise ServiceError(
                 "LLM_KEY_MISSING",
                 f"模型「{model.name}」缺少 API Key，请在模型设置中补充。",
             )
-        url = chat_completions_url(model.base_url or "")
         payload: dict[str, Any] = {
             "model": model.model_name,
             "messages": messages,

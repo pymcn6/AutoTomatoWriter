@@ -5,6 +5,7 @@ import {
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type Audience,
   type BookDetail,
   type OptionItem,
@@ -77,6 +78,7 @@ export default function BookFormPage() {
   const [pageReloadKey, setPageReloadKey] = useState(0);
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitUnknown, setSubmitUnknown] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
 
   const [fanqieState, setFanqieState] = useState<FanqieState>("checking");
@@ -113,7 +115,7 @@ export default function BookFormPage() {
         setErrors({});
       })
       .catch((error) => {
-        if (isAbortError(error)) return;
+        if (isAbortError(error) || controller.signal.aborted) return;
         setPageError(getErrorMessage(error, "未能读取书籍信息，请稍后重试。"));
       })
       .finally(() => {
@@ -132,7 +134,7 @@ export default function BookFormPage() {
         setFanqieState(status.configured ? "configured" : "unconfigured");
       })
       .catch((error) => {
-        if (isAbortError(error)) return;
+        if (isAbortError(error) || controller.signal.aborted) return;
         setFanqieState("error");
       });
     return () => controller.abort();
@@ -157,7 +159,7 @@ export default function BookFormPage() {
         setLabels(Array.isArray(labelList) ? labelList.map((item) => ({ id: String(item.id), name: item.name })) : []);
       })
       .catch((error) => {
-        if (isAbortError(error)) return;
+        if (isAbortError(error) || controller.signal.aborted) return;
         setCategories([]);
         setLabels([]);
         setOptionsError(getErrorMessage(error, "分类与标签加载失败，可以手动填写分类 ID 与名称。"));
@@ -245,6 +247,7 @@ export default function BookFormPage() {
     if (saving) return;
     setSubmitAttempted(true);
     setSubmitError(null);
+    setSubmitUnknown(false);
     const nextErrors = validateBookForm(form);
     setErrors(nextErrors);
     const firstError = FIELD_FOCUS_ORDER.find((item) => nextErrors[item.key]);
@@ -273,6 +276,7 @@ export default function BookFormPage() {
       }
     } catch (error) {
       setSubmitError(getErrorMessage(error, "保存失败，请稍后重试。"));
+      setSubmitUnknown(isUnknownOutcome(error));
       window.requestAnimationFrame(() => {
         submitErrorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       });
@@ -371,7 +375,7 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="题材类型" htmlFor="book-genre" required error={errors.genre} hint="例如：都市异闻、古代言情、科幻悬疑。">
+              <Field label="题材类型" htmlFor="book-genre" required error={errors.genre} hint="例如：都市异闻、古代言情、科幻悬疑；最多 120 个字符。">
                 <input
                   id="book-genre"
                   className="input"
@@ -439,7 +443,7 @@ export default function BookFormPage() {
                 <p className="field-mini-note">切换频向会清空已选平台分类与标签，切换后请重新选择。</p>
               </Field>
 
-              <Field label="作品基调" htmlFor="book-tone" required error={errors.tone} hint="例如：克制、温暖、带一点悬疑；或：明快、热血、节奏紧凑。">
+              <Field label="作品基调" htmlFor="book-tone" required error={errors.tone} hint="例如：克制、温暖、带一点悬疑；或：明快、热血、节奏紧凑。最多 2000 个字符。">
                 <input
                   id="book-tone"
                   className="input"
@@ -471,7 +475,7 @@ export default function BookFormPage() {
               htmlFor="book-core-hook"
               required
               error={errors.core_hook}
-              hint="用一两句话写清：读者为什么想继续读下去？"
+              hint="用一两句话写清：读者为什么想继续读下去？最多 2000 个字符。"
             >
               <textarea
                 id="book-core-hook"
@@ -486,7 +490,7 @@ export default function BookFormPage() {
             </Field>
 
             <div className="form-grid-2">
-              <Field label="世界观与背景" htmlFor="book-setting" required error={errors.setting} hint="时代、地点、社会规则，或幻想设定的边界。">
+              <Field label="世界观与背景" htmlFor="book-setting" required error={errors.setting} hint="时代、地点、社会规则，或幻想设定的边界。最多 4000 个字符。">
                 <textarea
                   id="book-setting"
                   className="textarea"
@@ -499,7 +503,7 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="主角设定" htmlFor="book-protagonist" required error={errors.protagonist} hint="身份、性格、能力、弱点，以及最想要的东西。">
+              <Field label="主角设定" htmlFor="book-protagonist" required error={errors.protagonist} hint="身份、性格、能力、弱点，以及最想要的东西。最多 4000 个字符。">
                 <textarea
                   id="book-protagonist"
                   className="textarea"
@@ -512,7 +516,7 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="重要配角" htmlFor="book-supporting" required error={errors.supporting} hint="至少写出一位关键配角，以及他与主角的关系。">
+              <Field label="重要配角" htmlFor="book-supporting" required error={errors.supporting} hint="至少写出一位关键配角，以及他与主角的关系。最多 4000 个字符。">
                 <textarea
                   id="book-supporting"
                   className="textarea"
@@ -525,7 +529,7 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="核心冲突" htmlFor="book-main-conflict" required error={errors.main_conflict} hint="主线要解决的核心矛盾，以及阻碍来自哪里。">
+              <Field label="核心冲突" htmlFor="book-main-conflict" required error={errors.main_conflict} hint="主线要解决的核心矛盾，以及阻碍来自哪里。最多 4000 个字符。">
                 <textarea
                   id="book-main-conflict"
                   className="textarea"
@@ -539,7 +543,7 @@ export default function BookFormPage() {
               </Field>
             </div>
 
-            <Field label="创新点" htmlFor="book-innovation" required error={errors.innovation} hint="与同类作品相比，最有辨识度的设定、结构或写法是什么？">
+            <Field label="创新点" htmlFor="book-innovation" required error={errors.innovation} hint="与同类作品相比，最有辨识度的设定、结构或写法是什么？最多 2000 个字符。">
               <textarea
                 id="book-innovation"
                 className="textarea"
@@ -552,7 +556,7 @@ export default function BookFormPage() {
               />
             </Field>
 
-            <Field label="补充说明" htmlFor="book-extra-notes" error={errors.extra_notes} hint="选填：禁忌、必须出现的情节、称呼习惯或其他注意事项。">
+            <Field label="补充说明" htmlFor="book-extra-notes" error={errors.extra_notes} hint="选填：禁忌、必须出现的情节、称呼习惯或其他注意事项。最多 8000 个字符。">
               <textarea
                 id="book-extra-notes"
                 className="textarea"
@@ -578,14 +582,13 @@ export default function BookFormPage() {
           </div>
           <div className="form-section-body">
             <div className="form-grid-3">
-              <Field label="总章节数" htmlFor="book-total-chapters" required error={errors.total_chapters} hint="5–200 章。">
+              <Field label="总章节数" htmlFor="book-total-chapters" required error={errors.total_chapters} hint="填写正整数，按作品实际篇幅规划。">
                 <input
                   id="book-total-chapters"
                   className="input input-number"
                   type="number"
                   inputMode="numeric"
-                  min={5}
-                  max={200}
+                  min={1}
                   step={1}
                   value={form.total_chapters}
                   onChange={(event) => update("total_chapters", event.target.value)}
@@ -594,14 +597,13 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="每章目标字数" htmlFor="book-target-words" required error={errors.target_words_per_chapter} hint="1500–10000 字。">
+              <Field label="每章目标字数" htmlFor="book-target-words" required error={errors.target_words_per_chapter} hint="填写正整数，按章节需要设定目标。">
                 <input
                   id="book-target-words"
                   className="input input-number"
                   type="number"
                   inputMode="numeric"
-                  min={1500}
-                  max={10000}
+                  min={1}
                   step={100}
                   value={form.target_words_per_chapter}
                   onChange={(event) => update("target_words_per_chapter", event.target.value)}
@@ -610,14 +612,13 @@ export default function BookFormPage() {
                 />
               </Field>
 
-              <Field label="每章最低字数" htmlFor="book-min-words" required error={errors.min_words_per_chapter} hint="0 表示自动校验；手动设置时不少于 1000 字，且不高于目标字数。">
+              <Field label="每章最低字数" htmlFor="book-min-words" required error={errors.min_words_per_chapter} hint="0 表示自动校验；手动设置时不能高于每章目标字数。">
                 <input
                   id="book-min-words"
                   className="input input-number"
                   type="number"
                   inputMode="numeric"
                   min={0}
-                  max={10000}
                   step={100}
                   value={form.min_words_per_chapter}
                   onChange={(event) => update("min_words_per_chapter", event.target.value)}
@@ -653,7 +654,7 @@ export default function BookFormPage() {
                   <span className="check-box" aria-hidden="true"><Check size={13} weight="bold" /></span>
                   <span className="check-copy">
                     <span className="check-label">自动发布章节</span>
-                    <span className="check-description">章节通过字数校验后，自动加入发布队列。发布前请确认作品状态、签约方式与平台要求。</span>
+                    <span className="check-description">章节完成写作后，自动加入发布队列。发布前请确认作品状态、签约方式与平台要求。</span>
                   </span>
                 </label>
                 <label className="check-row" htmlFor="book-pause-after-planning">
@@ -846,11 +847,14 @@ export default function BookFormPage() {
                     {form.platform_labels.length > 0 ? ` 当前已选：${form.platform_labels.map((item) => item.name).join("、")}。` : ""}
                   </p>
                 ) : null}
+                {errors.platform_labels ? (
+                  <p className="field-error" role="alert">{errors.platform_labels}</p>
+                ) : null}
               </div>
             </div>
 
             <div className="form-grid-2">
-              <Field label="主角姓名 1" htmlFor="book-protagonist-1" error={errors.platform_protagonist_1} hint="选填，用于平台发布时填写主角信息。">
+              <Field label="主角姓名 1" htmlFor="book-protagonist-1" error={errors.platform_protagonist_1} hint="选填，用于平台发布时填写主角信息；最多 5 个字符。">
                 <input
                   id="book-protagonist-1"
                   className="input"
@@ -858,11 +862,12 @@ export default function BookFormPage() {
                   value={form.platform_protagonist_1}
                   onChange={(event) => update("platform_protagonist_1", event.target.value)}
                   placeholder="第一位主角的姓名"
-                  aria-describedby="book-protagonist-1-hint"
+                  aria-invalid={Boolean(errors.platform_protagonist_1) || undefined}
+                  aria-describedby={describedBy("book-protagonist-1", errors.platform_protagonist_1, true)}
                   autoComplete="off"
                 />
               </Field>
-              <Field label="主角姓名 2" htmlFor="book-protagonist-2" error={errors.platform_protagonist_2} hint="选填，没有第二位主角可以留空。">
+              <Field label="主角姓名 2" htmlFor="book-protagonist-2" error={errors.platform_protagonist_2} hint="选填，没有第二位主角可以留空；最多 5 个字符。">
                 <input
                   id="book-protagonist-2"
                   className="input"
@@ -870,7 +875,8 @@ export default function BookFormPage() {
                   value={form.platform_protagonist_2}
                   onChange={(event) => update("platform_protagonist_2", event.target.value)}
                   placeholder="第二位主角的姓名"
-                  aria-describedby="book-protagonist-2-hint"
+                  aria-invalid={Boolean(errors.platform_protagonist_2) || undefined}
+                  aria-describedby={describedBy("book-protagonist-2", errors.platform_protagonist_2, true)}
                   autoComplete="off"
                 />
               </Field>
@@ -880,7 +886,23 @@ export default function BookFormPage() {
 
         <div className="form-submit-area" ref={submitErrorRef}>
           {submitError ? (
-            <Alert tone="danger" title={isEdit ? "未能保存修改" : "未能创建书籍"}>{submitError}</Alert>
+            <Alert
+              tone="danger"
+              title={
+                submitUnknown
+                  ? isEdit
+                    ? "保存结果未确认"
+                    : "创建结果未确认"
+                  : isEdit
+                    ? "未能保存修改"
+                    : "未能创建书籍"
+              }
+            >
+              <p>{submitError}</p>
+              {submitUnknown ? (
+                <p className="alert-note">请先返回书籍列表确认内容是否已经保存或创建，不要重复提交；需要重试前请先核对最新数据。</p>
+              ) : null}
+            </Alert>
           ) : null}
           {submitAttempted && errorCount > 0 ? (
             <Alert tone="warning" title={`还有 ${errorCount} 项需要调整`}>

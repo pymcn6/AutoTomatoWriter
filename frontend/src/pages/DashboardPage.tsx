@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
@@ -74,8 +74,10 @@ export default function DashboardPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
+  const requestSeqRef = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
       const [models, routes, fanqie, books, activeJobs, recentJobs] = await Promise.all([
@@ -86,10 +88,10 @@ export default function DashboardPage() {
         settle(api.getJobs("active", 12, signal)),
         settle(api.getJobs("all", 8, signal)),
       ]);
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== requestSeqRef.current) return;
       setData({ models, routes, fanqie, books, activeJobs, recentJobs });
     } catch (error) {
-      if (isAbortError(error)) return;
+      if (isAbortError(error) || signal?.aborted || seq !== requestSeqRef.current) return;
       setData({
         models: { value: null, error: getErrorMessage(error) },
         routes: { value: null, error: getErrorMessage(error) },
@@ -99,14 +101,18 @@ export default function DashboardPage() {
         recentJobs: { value: null, error: getErrorMessage(error) },
       });
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 卸载/重试后，之前那一轮工作台读取（含部分已成功的请求）不得回写旧数据。
+      requestSeqRef.current += 1;
+    };
   }, [load, reloadKey]);
 
   const retry = () => setReloadKey((key) => key + 1);
@@ -137,8 +143,10 @@ export default function DashboardPage() {
 
   const fanqieConfigured = data.fanqie.value?.configured === true;
   const fanqieCheck = fanqieCheckMeta(data.fanqie.value?.last_check_status);
+  const fanqieProbeOk = fanqieCheck.tone === "success";
+  const fanqieVerified = fanqieConfigured && fanqieProbeOk;
   const bookCount = data.books.value?.length ?? 0;
-  const checklistDone = Number(routeReady) + Number(fanqieConfigured) + Number(bookCount > 0);
+  const checklistDone = Number(routeReady) + Number(fanqieVerified) + Number(bookCount > 0);
 
   const checklist = [
     {
@@ -162,15 +170,27 @@ export default function DashboardPage() {
     {
       key: "fanqie",
       number: "02",
-      title: "番茄账号已登录",
-      done: fanqieConfigured,
+      title: fanqieVerified
+        ? "番茄发布凭据已保存，登录探测有效"
+        : fanqieConfigured
+          ? "番茄发布凭据已保存，登录尚未确认有效"
+          : "保存并验证番茄发布凭据",
+      done: fanqieVerified,
       error: Boolean(data.fanqie.error),
       description: data.fanqie.error
-        ? "暂时无法读取番茄账号状态，请稍后重试。"
+        ? "暂时无法读取番茄发布凭据与探测状态，请稍后重试。"
         : fanqieConfigured
-          ? `最近探测：${fanqieCheck.label}${data.fanqie.value?.last_check_message ? ` · ${data.fanqie.value.last_check_message}` : ""}`
-          : "在“番茄账号”页粘贴本人浏览器中的 Cookie 并验证后，才能发布章节或同步分类与标签。",
-      note: data.fanqie.error ? "读取失败" : fanqieConfigured ? "已配置" : "待配置",
+          ? fanqieProbeOk
+            ? `已保存发布凭据；最近探测：登录有效${data.fanqie.value?.last_check_message ? ` · ${data.fanqie.value.last_check_message}` : ""}。该结果仅代表最近一次探测，之后仍可能失效，可在「番茄账号」页重新验证。`
+            : `已保存发布凭据；最近探测：${fanqieCheck.label}${data.fanqie.value?.last_check_message ? ` · ${data.fanqie.value.last_check_message}` : ""}。保存凭据不等于当前登录有效，请到「番茄账号」页查看状态并重新验证。`
+          : "尚未保存番茄发布凭据。在“番茄账号”页粘贴本人浏览器中的 Cookie 并验证后，才能发布章节或同步分类与标签。",
+      note: data.fanqie.error
+        ? "读取失败"
+        : fanqieConfigured
+          ? fanqieProbeOk
+            ? "已保存凭据 · 最近探测有效"
+            : `已保存凭据 · ${fanqieCheck.label}`
+          : "未保存凭据",
       to: "/fanqie",
       action: fanqieConfigured ? "查看账号状态" : "去填写 Cookie",
       icon: Key,

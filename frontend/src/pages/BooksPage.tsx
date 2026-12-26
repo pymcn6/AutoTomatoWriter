@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowClockwise, ArrowRight, BookOpenText, Plus, X } from "@phosphor-icons/react";
 import { api, getErrorMessage, isAbortError, type Book } from "../api";
@@ -37,20 +37,22 @@ export default function BooksPage() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<BookFilter>("all");
   const [reloadKey, setReloadKey] = useState(0);
+  const requestSeqRef = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal, background = false) => {
+    const seq = ++requestSeqRef.current;
     if (background) setRefreshing(true);
     else setLoading(true);
     setError(null);
     try {
       const list = await api.getBooks(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== requestSeqRef.current) return;
       setBooks(Array.isArray(list) ? list : []);
     } catch (err) {
-      if (isAbortError(err)) return;
-      if (!signal?.aborted) setError(getErrorMessage(err, "书籍列表加载失败，请稍后重试。"));
+      if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
+      setError(getErrorMessage(err, "书籍列表加载失败，请稍后重试。"));
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === requestSeqRef.current) {
         setLoading(false);
         setRefreshing(false);
       }
@@ -60,7 +62,10 @@ export default function BooksPage() {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      requestSeqRef.current += 1;
+    };
   }, [load, reloadKey]);
 
   const sorted = useMemo(

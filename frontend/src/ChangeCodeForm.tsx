@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from "react";
 import { LockKey } from "@phosphor-icons/react";
-import { getErrorMessage } from "./api";
+import { getErrorMessage, isUnknownOutcome } from "./api";
 import { useAuth } from "./AuthContext";
 import { Alert, Button, Field } from "./ui";
 import { validateCodeChange, type CodeChangeErrors } from "./utils";
@@ -18,6 +18,7 @@ export default function ChangeCodeForm({
   const [confirm, setConfirm] = useState("");
   const [errors, setErrors] = useState<CodeChangeErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
+  const [formErrorUnknown, setFormErrorUnknown] = useState(false);
   const [saving, setSaving] = useState(false);
   const currentRef = useRef<HTMLInputElement>(null);
   const nextRef = useRef<HTMLInputElement>(null);
@@ -26,6 +27,7 @@ export default function ChangeCodeForm({
   const clearError = (key: keyof CodeChangeErrors) => {
     setErrors((previous) => (previous[key] ? { ...previous, [key]: undefined } : previous));
     setFormError(null);
+    setFormErrorUnknown(false);
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -34,6 +36,7 @@ export default function ChangeCodeForm({
     const nextErrors = validateCodeChange(current, next, confirm);
     setErrors(nextErrors);
     setFormError(null);
+    setFormErrorUnknown(false);
     if (nextErrors.current) {
       currentRef.current?.focus();
       return;
@@ -48,13 +51,15 @@ export default function ChangeCodeForm({
     }
     setSaving(true);
     try {
-      await changeCode(current.trim(), next);
+      // 与后端 ChangeCodeRequest 的 str_strip_whitespace 对齐：三个输入都按 trim 后提交/比较。
+      await changeCode(current.trim(), next.trim());
       setCurrent("");
       setNext("");
       setConfirm("");
       onSuccess?.();
     } catch (error) {
       setFormError(getErrorMessage(error, "授权码修改失败，请稍后重试。"));
+      setFormErrorUnknown(isUnknownOutcome(error));
     } finally {
       setSaving(false);
     }
@@ -62,7 +67,14 @@ export default function ChangeCodeForm({
 
   return (
     <form className="form-stack" onSubmit={handleSubmit} noValidate>
-      {formError ? <Alert tone="danger" title="未能修改授权码">{formError}</Alert> : null}
+      {formError ? (
+        <Alert tone="danger" title={formErrorUnknown ? "授权码修改结果未确认" : "未能修改授权码"}>
+          <p>{formError}</p>
+          {formErrorUnknown ? (
+            <p className="alert-note">请先退出登录并尝试用新授权码登录，确认修改是否已经生效，再决定是否重试；结果未确认前不要用旧授权码重复提交。</p>
+          ) : null}
+        </Alert>
+      ) : null}
 
       <Field
         label="当前授权码"
@@ -93,7 +105,7 @@ export default function ChangeCodeForm({
         htmlFor="code-next"
         required
         error={errors.next}
-        hint="8–64 位，建议使用密码管理器生成并保存。请勿使用初始授权码。"
+        hint="8–64 位（首尾空格会被忽略），建议使用密码管理器生成并保存。请勿使用初始授权码。"
       >
         <input
           ref={nextRef}

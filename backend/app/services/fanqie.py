@@ -37,7 +37,19 @@ _CSRF_TOKEN_ROUTES = (
 )
 
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_STRUCTURE_LINE = re.compile(r"^(?:#{1,6}\s+|_{3,}$|-\s{3,}$|\*{3,}$)")
+# Only the headings rendered by novel.render_chapter() delimit chapter sections.
+# Their order is fixed by the template: summary -> opening -> body -> notes.
+_TEMPLATE_SECTIONS: dict[str, int] = {
+    "本章概要": 0,
+    "章首引子": 1,
+    "正文": 2,
+    "章节备注": 3,
+}
+_PUBLIC_SECTIONS = ("章首引子", "正文")
+_TEMPLATE_HEADING = re.compile(
+    r"^##[ \t]+(" + "|".join(_TEMPLATE_SECTIONS) + r")[ \t]*$"
+)
+_MARKDOWN_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 _MARKDOWN_LIST = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 
 
@@ -168,17 +180,37 @@ def plain_text_to_html(text: str) -> str:
     paragraphs: list[str] = []
     for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw_line.strip()
-        if not line or _STRUCTURE_LINE.fullmatch(line):
+        if not line:
             continue
         if line.startswith(">"):
             line = line.lstrip(">").strip()
-        # A heading is normally structural. The story text lives below these headings.
-        if line.startswith("#"):
+            if not line:
+                continue
+        # Markdown block markers are formatting, not story text. Drop thematic
+        # breaks (including spaced forms such as "- - -"), then turn headings and
+        # list items into plain paragraphs without ever emitting raw HTML.
+        if _is_horizontal_rule(line):
+            continue
+        if set(line) == {"#"}:
             continue
         line = _MARKDOWN_LIST.sub("", line).strip()
+        heading = _MARKDOWN_HEADING.fullmatch(line)
+        if heading:
+            line = heading.group(1).strip()
         if line:
             paragraphs.append(f"<p>{html.escape(line, quote=False)}</p>")
     return "".join(paragraphs)
+
+
+def _is_horizontal_rule(line: str) -> bool:
+    """Recognizes Markdown thematic breaks like ---, ***, ___ or - - -."""
+
+    characters = [character for character in line if character not in " \t"]
+    return (
+        len(characters) >= 3
+        and len(set(characters)) == 1
+        and characters[0] in "-*_"
+    )
 
 
 def draft_plain_text(opening: str, body: str, ending_hook: str) -> str:
@@ -187,23 +219,45 @@ def draft_plain_text(opening: str, body: str, ending_hook: str) -> str:
 
 
 def chapter_markdown_to_plain_text(markdown: str) -> str:
-    """Extracts the public prose, excluding summary and author-only notes."""
+    """Extracts the public prose, excluding summary and author-only notes.
 
+    Only the template's own level-two headings delimit sections, and sections can
+    only advance in template order. A ``## ...`` heading written inside the
+    opening or body is therefore kept as prose instead of dropping the rest of
+    the chapter.
+    """
+
+    source = markdown.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
     sections: dict[str, list[str]] = {}
     current: str | None = None
-    for raw_line in markdown.replace("\r\n", "\n").split("\n"):
+    current_rank = -1
+    found_public = False
+    for raw_line in source.split("\n"):
         line = raw_line.rstrip()
-        heading = re.match(r"^##\s+(.+?)\s*$", line)
+        heading = _TEMPLATE_HEADING.fullmatch(line)
         if heading:
-            current = heading.group(1)
-            sections.setdefault(current, [])
-        elif current is not None:
+            name = heading.group(1)
+            rank = _TEMPLATE_SECTIONS[name]
+            if rank > current_rank:
+                current = name
+                current_rank = rank
+                sections.setdefault(name, [])
+                if name in _PUBLIC_SECTIONS:
+                    found_public = True
+                continue
+            # Same or earlier template heading inside prose: keep it as content.
+        if current is not None:
+            probe = line.strip()
+            if probe.startswith(">"):
+                probe = probe.lstrip(">").strip()
+            if _is_horizontal_rule(probe):
+                continue
             sections[current].append(line)
-    chosen = []
-    for name in ("章首引子", "正文"):
-        chosen.extend(sections.get(name, []))
-    if not chosen:
+    if not found_public:
         return markdown
+    chosen: list[str] = []
+    for name in _PUBLIC_SECTIONS:
+        chosen.extend(sections.get(name, []))
     return "\n".join(chosen)
 
 

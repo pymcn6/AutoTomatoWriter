@@ -4,7 +4,7 @@
 
 把 [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill) 的写书流程与番茄小说作者后台放进同一个网站：配置书籍、模型和番茄登录态，交给任务去规划、写作、检查字数并上传。
 
-项目提供完整源码、测试和 Docker Compose。默认单管理员、SQLite、直接 HTTP 提供服务。
+项目提供完整源码、测试和 Docker Compose。单管理员、SQLite；默认只监听宿主机回环地址并要求 HTTPS 反向代理访问。
 
 线上实例：<https://writer.pym.plus>
 
@@ -22,7 +22,7 @@
 - 先看规划再决定是否继续；也可手动确认规划后一直写到完稿。
 - 需要时创建番茄书、创建章节并发布。登录态和 API Key 加密保存，浏览器拿不到明文。
 - 发布结果不明时停在待确认，避免重复发章。
-- 番茄接口规则放在仓库的一个 JSON 文件里，服务会定时或手动拉取新版本。
+- 番茄接口规则放在仓库的一个 JSON 文件里，可手动拉取；定时拉取默认关闭，需显式设置间隔。
 - 编辑风格、暗色模式、移动端布局和首次登录强制改密。
 
 ## 快速开始
@@ -35,7 +35,7 @@ docker compose up -d --build
 docker compose exec app cat /data/initial-access-code.txt
 ```
 
-打开 `http://服务器地址:18080`，输入上一步的随机初始授权码，按提示改成自己的访问码。初始码只在首次初始化时生成；改密后文件会删除。
+默认只监听服务器回环地址，不能从公网直接打开 `http://服务器地址:18080`。请按[部署说明](docs/DEPLOY.md)先配置 HTTPS 反向代理，或通过 SSH 本机端口转发临时访问，再输入上一步的随机初始授权码并按提示改成自己的访问码。初始码只在首次初始化时生成；改密后文件会删除。
 
 也可以直接使用已发布的镜像。把 `.env` 中的 `ATW_IMAGE_TAG` 设为 [Releases](https://github.com/pymcn6/AutoTomatoWriter/releases) 里的版本号，然后执行：
 
@@ -53,11 +53,11 @@ docker compose up -d
 3. 新建书籍。可先开启“规划后暂停”，确认规划后再继续。
 4. 在任务页看进度与日志；章节写好后可自动发布，也可在书稿里手动发布或重试。
 
-首次登录强制改密，没有所有部署通用的默认密码。若要让公网访问，请先读[部署说明](docs/DEPLOY.md)里关于 HTTP 明文传输的提示。
+首次登录强制改密，没有所有部署通用的默认密码。公开访问必须经 HTTPS；不要直接公开容器端口，也不要关闭会话 Cookie 的 Secure 默认值。旧 `.env` 中覆盖安全默认值的变量也应先按[部署说明](docs/DEPLOY.md)检查并更新。
 
 ## 在线更新规则
 
-修改 GitHub 仓库中的 [`rules/fanqie.json`](rules/fanqie.json)，把顶层 `revision` 加一后提交到 `main` 分支。运行中的服务默认每 24 小时拉取一次，也可在“规则与更新”点击检查。只接受合法且更高版本的规则；同一版本改内容会被拒绝，旧版本继续生效。
+修改 GitHub 仓库中的 [`rules/fanqie.json`](rules/fanqie.json)，把顶层 `revision` 加一后提交到 `main` 分支。运行中的服务默认只使用镜像内置规则，不会自动追 `main`；需要定时更新时显式把 `ATW_RULE_REFRESH_HOURS` 设为正数小时。也可在“规则与更新”点击手动检查。只接受合法且更高版本的规则；同一版本改内容会被拒绝，旧版本继续生效。
 
 这只更新番茄接口的路径、表单字段、响应提取方式和固定请求头。后端程序与前端页面不会热更新，改代码后要重新构建镜像。详细字段见[规则说明](docs/RULES.md)。
 
@@ -80,13 +80,14 @@ Compose 会读取项目根目录的 `.env`。常用变量：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ATW_BIND_ADDR` | `0.0.0.0` | 宿主机监听地址，反向代理部署可设为 `127.0.0.1` |
+| `ATW_BIND_ADDR` | `127.0.0.1` | 宿主机回环监听地址；通过 HTTPS 反向代理访问，不要直接公开端口 |
 | `ATW_PORT` | `18080` | 宿主机端口 |
 | `ATW_IMAGE_TAG` | `latest` | GHCR 镜像标签，生产部署建议固定版本号 |
 | `ATW_RULE_FEED_URL` | 本仓库 `main` 分支的 `rules/fanqie.json`（jsDelivr 镜像） | 规则更新源 |
-| `ATW_RULE_REFRESH_HOURS` | `24` | 自动检查间隔，设为 `0` 可关闭定时拉取 |
+| `ATW_RULE_REFRESH_HOURS` | `0` | 自动拉取规则的小时数；默认关闭，设为正数前请评估规则源可变且未验签的风险 |
 | `ATW_WORKER_ENABLED` | `true` | 是否运行写作与发布队列 |
-| `ATW_COOKIE_SECURE` | `false` | 仅 HTTPS 时设为 `true` |
+| `ATW_COOKIE_SECURE` | `true` | 会话 Cookie 只经 HTTPS 发送；仅回环 + 加密 SSH 隧道的临时纯 HTTP 调试可短暂关闭 |
+| `ATW_TRUSTED_PROXIES` | 空 | 可信反向代理的 IP/CIDR，逗号分隔；只在请求确实经过该代理时才填写，切勿填 `0.0.0.0/0` |
 | `ATW_SESSION_DAYS` | `7` | 登录会话有效天数 |
 
 其余 `ATW_*` 变量见 [backend/app/config.py](backend/app/config.py)。
@@ -107,6 +108,8 @@ pnpm run dev
 ```
 
 Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`。前端开发服务器位于 `http://localhost:5173`，后端接口默认在 `http://127.0.0.1:8000`。更完整的说明见[使用说明](docs/USAGE.md)。
+
+本地开发服务器默认经 HTTP 访问；仅在本地调试时可在启动后端的环境里显式设置 `ATW_COOKIE_SECURE=false`，不要把该设置用于公开或反代部署。
 
 ## 文档
 

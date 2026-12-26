@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   ArrowClockwise,
@@ -23,6 +23,7 @@ import {
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type BookDetail,
   type BookPlan,
   type ChapterDetail,
@@ -53,7 +54,9 @@ import {
   copyText,
   formatDateTime,
   formatNumber,
+  isAutoMinWords,
   isChapterReady,
+  isCancelPending,
   jobStatusMeta,
   publicationStatusMeta,
   resolveBookProgress,
@@ -66,6 +69,78 @@ type ConfirmKind = "cancel" | "delete";
 
 const POLLING_BOOK_STATUSES = ["queued", "planning", "writing", "waiting_approval"];
 const POLLING_JOB_STATUSES = ["queued", "running", "waiting_approval"];
+const ACTIVE_PUBLICATION_STATUSES = ["queued", "publishing"];
+
+function timestampOf(value: string | null | undefined): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** 合并发布记录：旧快照不能让刚提交的 queued/publishing 回退；终态或更新的快照为准。 */
+function mergePublication(
+  previous: PublicationSummary | null | undefined,
+  incoming: PublicationSummary | null | undefined,
+): PublicationSummary | null {
+  if (!previous) return incoming ?? null;
+  if (!incoming) return ACTIVE_PUBLICATION_STATUSES.includes(previous.status) ? previous : null;
+  if (previous.id === incoming.id && timestampOf(previous.updated_at) > timestampOf(incoming.updated_at)) {
+    // 写响应（可能是终态 published/failed）比更早发出的 GET 更新，旧快照不得回退它。
+    return previous;
+  }
+  return incoming;
+}
+
+/** 合并最近任务：新任务的写响应不能被旧快照覆盖，取消/暂停请求标记不能回退。 */
+function mergeJobSnapshot(previous: Job | null | undefined, incoming: Job | null | undefined): Job | null {
+  if (!incoming) return previous ?? null;
+  if (!previous) return incoming;
+  if (previous.id > incoming.id) return previous;
+  if (previous.id < incoming.id) return incoming;
+  const merged: Job = { ...incoming };
+  if (
+    previous.cancel_requested &&
+    !incoming.cancel_requested &&
+    ["queued", "running", "waiting_approval"].includes(incoming.status)
+  ) {
+    merged.cancel_requested = true;
+  }
+  if (
+    previous.pause_requested &&
+    !incoming.pause_requested &&
+    ["queued", "running"].includes(incoming.status) &&
+    timestampOf(previous.updated_at) >= timestampOf(incoming.updated_at)
+  ) {
+    merged.pause_requested = true;
+  }
+  return merged;
+}
+
+function mergeBookSnapshot(previous: BookDetail | null, incoming: BookDetail): BookDetail {
+  if (!previous || previous.id !== incoming.id) return incoming;
+  const previousChapters = new Map(
+    (Array.isArray(previous.chapters) ? previous.chapters : []).map((chapter) => [chapter.id, chapter]),
+  );
+  const chapters = (Array.isArray(incoming.chapters) ? incoming.chapters : []).map((chapter) => {
+    const old = previousChapters.get(chapter.id);
+    if (!old) return chapter;
+    const publication = mergePublication(old.publication, chapter.publication);
+    return publication === chapter.publication ? chapter : { ...chapter, publication };
+  });
+  return {
+    ...incoming,
+    chapters,
+    latest_job: mergeJobSnapshot(previous.latest_job, incoming.latest_job),
+  };
+}
+
+function describePublicationResult(chapterNumber: number, publication: PublicationSummary): string {
+  if (publication.status === "published") return `第 ${chapterNumber} 章已发布。`;
+  if (ACTIVE_PUBLICATION_STATUSES.includes(publication.status)) {
+    return `第 ${chapterNumber} 章已加入发布队列。`;
+  }
+  return `第 ${chapterNumber} 章发布状态：${publicationStatusMeta(publication.status).label}。`;
+}
 
 /* -------------------------------------------------------------------------- */
 /* 正文与规划的轻量排版                                                        */
@@ -305,6 +380,7 @@ export default function BookDetailPage() {
 
   const [confirmKind, setConfirmKind] = useState<ConfirmKind | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [confirmUnknown, setConfirmUnknown] = useState(false);
 
   const [readingNumber, setReadingNumber] = useState<number | null>(null);
   const [chapterDetail, setChapterDetail] = useState<ChapterDetail | null>(null);
@@ -315,6 +391,8 @@ export default function BookDetailPage() {
   const [attentionTarget, setAttentionTarget] = useState<{ chapter: ChapterSummary; publication: PublicationSummary } | null>(null);
   const [attentionAck, setAttentionAck] = useState(false);
   const [attentionError, setAttentionError] = useState<string | null>(null);
+  const [attentionUnknown, setAttentionUnknown] = useState(false);
+  const requestSeqRef = useRef(0);
 
   const loadBook = useCallback(
     async ({ signal, silent = false }: { signal?: AbortSignal; silent?: boolean } = {}) => {
@@ -324,18 +402,20 @@ export default function BookDetailPage() {
         setLoading(false);
         return;
       }
+      const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const data = await api.getBook(bookId, signal);
-        if (signal?.aborted) return;
-        setBook(data);
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
+        // 合并而非直接覆盖：写响应刚更新的 latest_job / publication 不能被更早发出的 GET 旧快照回退。
+        setBook((previous) => mergeBookSnapshot(previous, data));
         setError(null);
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
         setError(getErrorMessage(err, "未能加载书籍，请稍后重试。"));
         if (!silent) setBook(null);
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
       }
     },
     [bookId, validId],
@@ -346,14 +426,24 @@ export default function BookDetailPage() {
     setBook(null);
     setError(null);
     void loadBook({ signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 切书/卸载后，旧读取（含轮询与手动刷新）的响应一律作废。
+      requestSeqRef.current += 1;
+    };
   }, [loadBook, reloadKey]);
 
   const latestJob: Job | null = book?.latest_job ?? null;
+  const pollingChapters = Array.isArray(book?.chapters) ? book.chapters : [];
+  const queuedOrPublishingCount = pollingChapters.filter(
+    (chapter) => chapter.publication && ACTIVE_PUBLICATION_STATUSES.includes(chapter.publication.status),
+  ).length;
   const pollingActive = Boolean(
     book &&
       (POLLING_BOOK_STATUSES.includes(book.status) ||
-        (latestJob && POLLING_JOB_STATUSES.includes(latestJob.status))),
+        (latestJob && POLLING_JOB_STATUSES.includes(latestJob.status)) ||
+        // completed 作品只要还有 queued/publishing 的发布记录，也必须继续轮询到终态。
+        queuedOrPublishingCount > 0),
   );
 
   useEffect(() => {
@@ -365,11 +455,19 @@ export default function BookDetailPage() {
   }, [pollingActive, loadBook]);
 
   const runAction = useCallback(
-    async (key: string, action: () => Promise<unknown>, successMessage: string) => {
+    async <T,>(
+      key: string,
+      action: () => Promise<T>,
+      successMessage: string | ((result: T) => string),
+      apply?: (result: T) => void,
+    ) => {
       setBusyKey(key);
+      // 写请求开始后，此前在途的轮询响应不能再落地；写响应先落地，再 GET 对账。
+      requestSeqRef.current += 1;
       try {
-        await action();
-        toast.success(successMessage);
+        const result = await action();
+        apply?.(result);
+        toast.success(typeof successMessage === "function" ? successMessage(result) : successMessage);
         await loadBook({ silent: true });
       } catch (err) {
         toast.error(getErrorMessage(err, "操作失败，请稍后重试。"));
@@ -452,48 +550,94 @@ export default function BookDetailPage() {
 
   const chapters = Array.isArray(book.chapters) ? [...book.chapters].sort((a, b) => a.chapter_number - b.chapter_number) : [];
   const progress = resolveBookProgress(book, chapters);
-  const bookStatus = bookStatusMeta(book.status);
+  const pendingCancel = isCancelPending(latestJob);
+  const bookStatus = pendingCancel
+    ? { label: "正在停止", tone: "warning" as const }
+    : bookStatusMeta(book.status, pendingCancel);
   const readyCount = chapters.filter((chapter) => isChapterReady(chapter)).length;
   const publishedCount = chapters.filter((chapter) => chapter.publication?.status === "published").length;
   const publicationRecords = chapters.filter((chapter): chapter is ChapterSummary & { publication: PublicationSummary } => Boolean(chapter.publication));
   const publishCandidates = chapters.filter((chapter) => isChapterReady(chapter) && (!chapter.publication || chapter.publication.status === "cancelled"));
-  const activePublishCount = publicationRecords.filter((chapter) => ["queued", "publishing"].includes(chapter.publication.status)).length;
   const attentionCount = publicationRecords.filter((chapter) => ["failed", "needs_attention"].includes(chapter.publication.status)).length;
   const failedChapters = chapters.filter((chapter) => chapter.status === "failed").length;
-  const latestJobStatus = latestJob ? jobStatusMeta(latestJob.status) : null;
+  const latestJobStatus = latestJob ? jobStatusMeta(latestJob.status, latestJob.cancel_requested) : null;
   const anyBusy = busyKey !== null;
   const jobInProgress = latestJob?.status === "queued" || latestJob?.status === "running";
   const waitingApproval = latestJob ? latestJob.status === "waiting_approval" : book.status === "waiting_approval";
   const paused = latestJob ? latestJob.status === "paused" : book.status === "paused";
-  const canPause = Boolean(latestJob && (jobInProgress || latestJob.status === "waiting_approval") && !latestJob.pause_requested);
-  const pauseRequested = Boolean(latestJob && jobInProgress && latestJob.pause_requested);
-  const canCancel = Boolean(latestJob && ["queued", "running", "waiting_approval", "paused"].includes(latestJob.status));
+  // 后端只允许 queued / running 暂停；waiting_approval 点击必 409，因此不显示暂停。
+  const pauseRequested = Boolean(latestJob && jobInProgress && latestJob.pause_requested && !pendingCancel);
+  const canCancel = Boolean(
+    latestJob &&
+      ["queued", "running", "waiting_approval", "paused"].includes(latestJob.status) &&
+      !pendingCancel,
+  );
+  const cancelImmediate = Boolean(
+    latestJob && ["queued", "waiting_approval", "paused"].includes(latestJob.status),
+  );
+
+  const applyJobUpdate = (updated: Job) => {
+    setBook((previous) => {
+      if (!previous || previous.id !== bookId) return previous;
+      const latest_job = mergeJobSnapshot(previous.latest_job, updated);
+      let status = previous.status;
+      if (latest_job && latest_job.id === updated.id) {
+        if (updated.status === "cancelled") status = "cancelled";
+        else if (updated.status === "paused") status = "paused";
+        else if (updated.status === "queued" || updated.status === "waiting_approval") status = updated.status;
+        else if (updated.status === "failed" || updated.status === "completed") status = updated.status;
+      }
+      return { ...previous, latest_job, status };
+    });
+  };
+
+  const applyPublicationToChapter = (chapterId: number, publication: PublicationSummary) => {
+    setBook((previous) => {
+      if (!previous || previous.id !== bookId) return previous;
+      const chapters = (Array.isArray(previous.chapters) ? previous.chapters : []).map((chapter) =>
+        chapter.id === chapterId
+          ? { ...chapter, publication: mergePublication(chapter.publication, publication) }
+          : chapter,
+      );
+      return { ...previous, chapters };
+    });
+  };
 
   const handleApprove = () => {
     if (!latestJob || anyBusy) {
       if (!latestJob) toast.error("没有找到待确认的任务，请刷新后重试。");
       return;
     }
-    void runAction("approve", () => api.approveJobPlan(latestJob.id), "已确认规划，写作任务继续。");
+    void runAction(
+      "approve",
+      () => api.approveJobPlan(latestJob.id),
+      "已确认规划，写作任务继续。",
+      applyJobUpdate,
+    );
   };
 
   const handlePause = () => {
     if (!latestJob || anyBusy) return;
-    void runAction("pause", () => api.pauseJob(latestJob.id), "已请求暂停，当前步骤结束后任务会停下。");
+    void runAction(
+      "pause",
+      () => api.pauseJob(latestJob.id),
+      "已请求暂停，当前步骤结束后任务会停下。",
+      applyJobUpdate,
+    );
   };
 
   const handleResume = () => {
     if (anyBusy) return;
     if (latestJob) {
-      void runAction("resume", () => api.resumeJob(latestJob.id), "任务已继续。");
+      void runAction("resume", () => api.resumeJob(latestJob.id), "任务已继续。", applyJobUpdate);
     } else {
-      void runAction("start", () => api.startBookJob(book.id), "写作任务已启动。");
+      void runAction("start", () => api.startBookJob(book.id), "写作任务已启动。", applyJobUpdate);
     }
   };
 
   const handleStart = () => {
     if (anyBusy) return;
-    void runAction("start", () => api.startBookJob(book.id), "写作任务已启动。");
+    void runAction("start", () => api.startBookJob(book.id), "写作任务已启动。", applyJobUpdate);
   };
 
   const requestCancel = () => {
@@ -502,11 +646,13 @@ export default function BookDetailPage() {
       return;
     }
     setConfirmError(null);
+    setConfirmUnknown(false);
     setConfirmKind("cancel");
   };
 
   const requestDelete = () => {
     setConfirmError(null);
+    setConfirmUnknown(false);
     setConfirmKind("delete");
   };
 
@@ -514,18 +660,31 @@ export default function BookDetailPage() {
     if (busyKey === "cancel" || busyKey === "delete") return;
     setConfirmKind(null);
     setConfirmError(null);
+    setConfirmUnknown(false);
   };
 
   const handleConfirm = async () => {
     if (!confirmKind || anyBusy) return;
     setBusyKey(confirmKind);
     setConfirmError(null);
+    setConfirmUnknown(false);
+    requestSeqRef.current += 1;
     try {
       if (confirmKind === "cancel") {
         if (!latestJob) throw new Error("当前没有可取消的任务。");
-        await api.cancelJob(latestJob.id);
-        toast.success("任务已取消，已完成的章节与规划会保留。");
+        const updated = await api.cancelJob(latestJob.id);
+        applyJobUpdate(updated);
         setConfirmKind(null);
+        if (updated.status === "cancelled") {
+          toast.success("任务已取消，已完成的章节与规划会保留。");
+        } else if (updated.status === "running" || updated.status === "queued") {
+          // running 任务的后端取消只是设置 cancel_requested，必须等终态才能说“已取消”。
+          toast.info("已请求取消：当前步骤完成后停止，已经发出的步骤不会被中断。");
+        } else if (updated.status === "completed" || updated.status === "failed") {
+          toast.info("任务已结束，未能再取消；页面已刷新为最新状态。");
+        } else {
+          toast.info("已提交取消请求，请以任务最新状态为准。");
+        }
         await loadBook({ silent: true });
       } else {
         await api.deleteBook(book.id);
@@ -534,8 +693,14 @@ export default function BookDetailPage() {
         navigate("/books", { replace: true });
       }
     } catch (err) {
-      setConfirmError(getErrorMessage(err, confirmKind === "cancel" ? "取消任务失败，请稍后重试。" : "删除书籍失败，请稍后重试。"));
-      if (confirmKind === "cancel") await loadBook({ silent: true });
+      setConfirmError(
+        getErrorMessage(
+          err,
+          confirmKind === "cancel" ? "提交取消请求失败，请稍后重试。" : "删除书籍失败，请稍后重试。",
+        ),
+      );
+      setConfirmUnknown(isUnknownOutcome(err));
+      await loadBook({ silent: true });
     } finally {
       setBusyKey(null);
     }
@@ -546,7 +711,8 @@ export default function BookDetailPage() {
     void runAction(
       `publish-${chapter.id}`,
       () => api.publishChapter(chapter.id),
-      `第 ${chapter.chapter_number} 章已加入发布队列。`,
+      (publication: PublicationSummary) => describePublicationResult(chapter.chapter_number, publication),
+      (publication: PublicationSummary) => applyPublicationToChapter(chapter.id, publication),
     );
   };
 
@@ -555,13 +721,15 @@ export default function BookDetailPage() {
     void runAction(
       `retry-${publication.id}`,
       () => api.retryPublication(publication.id),
-      `第 ${chapter.chapter_number} 章已重新加入发布队列。`,
+      (updated: PublicationSummary) => describePublicationResult(chapter.chapter_number, updated),
+      (updated: PublicationSummary) => applyPublicationToChapter(chapter.id, updated),
     );
   };
 
   const openAttention = (chapter: ChapterSummary, publication: PublicationSummary) => {
     setAttentionAck(false);
     setAttentionError(null);
+    setAttentionUnknown(false);
     setAttentionTarget({ chapter, publication });
   };
 
@@ -570,6 +738,7 @@ export default function BookDetailPage() {
     setAttentionTarget(null);
     setAttentionAck(false);
     setAttentionError(null);
+    setAttentionUnknown(false);
   };
 
   const handleAttentionConfirm = async () => {
@@ -578,14 +747,19 @@ export default function BookDetailPage() {
     const key = `retry-${publication.id}`;
     setBusyKey(key);
     setAttentionError(null);
+    setAttentionUnknown(false);
+    requestSeqRef.current += 1;
     try {
-      await api.retryPublication(publication.id, true);
-      toast.success(`第 ${chapter.chapter_number} 章已重新加入发布队列。`);
+      const updated = await api.retryPublication(publication.id, true);
+      applyPublicationToChapter(chapter.id, updated);
+      toast.success(describePublicationResult(chapter.chapter_number, updated));
       setAttentionTarget(null);
       setAttentionAck(false);
       await loadBook({ silent: true });
     } catch (err) {
       setAttentionError(getErrorMessage(err, "重试发布失败，请稍后重试。"));
+      setAttentionUnknown(isUnknownOutcome(err));
+      await loadBook({ silent: true });
     } finally {
       setBusyKey(null);
     }
@@ -593,13 +767,21 @@ export default function BookDetailPage() {
 
   const handleBatchPublish = async () => {
     if (anyBusy || publishCandidates.length === 0) return;
+    const submittedChapters = [...publishCandidates];
     setBusyKey("publish-all");
+    requestSeqRef.current += 1;
     try {
       const result = await api.publishBook(
         book.id,
-        publishCandidates.map((chapter) => chapter.chapter_number),
+        submittedChapters.map((chapter) => chapter.chapter_number),
       );
-      const queuedCount = Array.isArray(result?.queued) ? result.queued.length : publishCandidates.length;
+      const queued = Array.isArray(result?.queued) ? result.queued : [];
+      queued.forEach((publication, index) => {
+        const chapterId =
+          typeof publication.chapter_id === "number" ? publication.chapter_id : submittedChapters[index]?.id;
+        if (typeof chapterId === "number") applyPublicationToChapter(chapterId, publication);
+      });
+      const queuedCount = queued.length;
       toast.success(queuedCount > 0 ? `批量发布已提交，共 ${queuedCount} 章加入发布队列。` : "没有新的章节进入发布队列。");
       await loadBook({ silent: true });
     } catch (err) {
@@ -615,6 +797,131 @@ export default function BookDetailPage() {
     const ok = await copyText(book.fanqie_book_id);
     if (ok) toast.success("已复制番茄作品 ID。");
     else toast.error("复制失败，请手动选中并复制作品 ID。");
+  };
+
+  // 章节空态按最近任务/作品状态给出真实进度或恢复入口，避免已有活动任务时误导用户再次启动（会 409）。
+  const renderEmptyChapters = (): { title: string; description: string; action: ReactNode } => {
+    const jobLink = latestJob ? (
+      <Link to={`/jobs/${latestJob.id}`} className="btn btn-secondary btn-sm">
+        查看任务进度
+      </Link>
+    ) : (
+      <Link to="/jobs" className="btn btn-secondary btn-sm">
+        查看任务列表
+      </Link>
+    );
+    if (!latestJob) {
+      if (book.status === "waiting_approval") {
+        return {
+          title: "规划等待确认",
+          description: "请先确认规划，任务才会继续写作并生成章节。当前不会重复启动任务。",
+          action: jobLink,
+        };
+      }
+      if (["queued", "planning", "writing"].includes(book.status)) {
+        return {
+          title: "写作任务正在推进，章节尚未生成",
+          description:
+            book.status === "writing"
+              ? "任务正在写作，生成的章节会按顺序显示在这里。"
+              : "任务已排队或正在生成规划；规划落库并确认后才会开始生成章节。当前已有进行中的任务，无需重复启动。",
+          action: jobLink,
+        };
+      }
+    }
+    if (latestJob && pendingCancel) {
+      return {
+        title: "任务正在停止，章节尚未生成",
+        description:
+          "已请求取消，当前步骤完成后任务会停止；任务进入「已取消」前不会重复启动。可到任务日志查看当前步骤。",
+        action: jobLink,
+      };
+    }
+    if (latestJob?.status === "queued" || latestJob?.status === "running") {
+      return {
+        title: latestJob.status === "queued" ? "写作任务已排队，等待开始" : "写作任务正在推进，章节尚未生成",
+        description:
+          latestJob.status === "queued"
+            ? "任务开始后会先生成规划；确认规划后才会开始写作并生成章节。当前无需重复启动，可查看任务进度。"
+            : "任务正在规划或写作，生成的规划与章节会显示在这里。当前已有进行中的任务，无需重复启动。",
+        action: jobLink,
+      };
+    }
+    if (latestJob?.status === "waiting_approval") {
+      return {
+        title: "规划等待确认，章节尚未开始生成",
+        description: "请先确认规划，任务才会继续写作并生成章节。",
+        action: (
+          <div className="empty-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={CheckCircle}
+              loading={busyKey === "approve"}
+              busyLabel="正在确认…"
+              disabled={anyBusy && busyKey !== "approve"}
+              onClick={handleApprove}
+            >
+              确认规划并继续
+            </Button>
+            {jobLink}
+          </div>
+        ),
+      };
+    }
+    if (latestJob?.status === "paused") {
+      return {
+        title: "任务已暂停，章节尚未生成",
+        description: "任务已停在检查点。继续任务后才会恢复规划或写作，生成的章节会显示在这里。",
+        action: (
+          <div className="empty-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={Play}
+              loading={busyKey === "resume"}
+              busyLabel="正在继续…"
+              disabled={anyBusy && busyKey !== "resume"}
+              onClick={handleResume}
+            >
+              继续任务
+            </Button>
+            {jobLink}
+          </div>
+        ),
+      };
+    }
+    if (latestJob?.status === "failed" || latestJob?.status === "cancelled") {
+      return {
+        title: latestJob.status === "cancelled" ? "任务已取消，尚未生成章节" : "最近任务未完成，尚未生成章节",
+        description: "可先查看任务日志了解原因；排除问题后可以重新启动新的写作任务。",
+        action: (
+          <div className="empty-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={Play}
+              loading={busyKey === "start"}
+              busyLabel="正在启动…"
+              disabled={anyBusy && busyKey !== "start"}
+              onClick={handleStart}
+            >
+              重新启动写作任务
+            </Button>
+            {jobLink}
+          </div>
+        ),
+      };
+    }
+    return {
+      title: "还没有章节",
+      description: "启动写作任务并确认规划后，章节会按顺序生成，并逐章显示在这里。",
+      action: (
+        <Button variant="primary" size="sm" icon={Play} onClick={handleStart} disabled={anyBusy}>
+          {book.status === "completed" ? "启动新的写作任务" : "启动写作任务"}
+        </Button>
+      ),
+    };
   };
 
   const canReadChapter = (chapter: ChapterSummary) =>
@@ -708,6 +1015,7 @@ export default function BookDetailPage() {
   ];
 
   const protagonistNames = [book.platform_protagonist_1, book.platform_protagonist_2].filter(Boolean).join("、");
+  const emptyChaptersState = renderEmptyChapters();
 
   return (
     <div className="page-stack book-detail-page">
@@ -717,7 +1025,13 @@ export default function BookDetailPage() {
           返回书籍列表
         </Link>
         <span className="topline-note">
-          {pollingActive ? "任务进行中，每 4 秒自动刷新" : "书籍信息以最近一次保存为准"}
+          {pollingActive
+            ? pendingCancel
+              ? "任务正在停止，每 4 秒自动刷新"
+              : queuedOrPublishingCount > 0 && !POLLING_BOOK_STATUSES.includes(book.status)
+                ? `有 ${queuedOrPublishingCount} 章正在发布或排队，每 4 秒自动刷新`
+                : "任务进行中，每 4 秒自动刷新"
+            : "书籍信息以最近一次保存为准"}
         </span>
       </div>
 
@@ -732,6 +1046,15 @@ export default function BookDetailPage() {
           }
         >
           <p>{error} 当前显示的是上一次成功读取的内容。</p>
+        </Alert>
+      ) : null}
+
+      {pendingCancel && latestJob ? (
+        <Alert tone="warning" title="已请求取消，正在停止">
+          <p>
+            提交取消请求后，任务会在当前正在执行的步骤完成后停止。已经发出的步骤（例如模型调用或正在进行的发布）不会被中断，可能仍会完成；任务进入「已取消」前会一直显示「正在停止」。
+          </p>
+          <p className="alert-note">已经完成的章节与已生成的规划会保留。停止完成前请不要删除书籍或更换账号。</p>
         </Alert>
       ) : null}
 
@@ -772,7 +1095,11 @@ export default function BookDetailPage() {
         </div>
 
         <div className="book-hero-actions" aria-label="书籍操作">
-          {waitingApproval ? (
+          {pendingCancel ? (
+            <Button variant="secondary" icon={Stop} disabled>
+              已请求取消，当前步骤完成后停止
+            </Button>
+          ) : waitingApproval ? (
             <Button
               variant="primary"
               icon={CheckCircle}
@@ -824,19 +1151,6 @@ export default function BookDetailPage() {
             </Button>
           )}
 
-          {canPause && !jobInProgress ? (
-            <Button
-              variant="secondary"
-              icon={Pause}
-              loading={busyKey === "pause"}
-              busyLabel="正在请求暂停…"
-              disabled={anyBusy && busyKey !== "pause"}
-              onClick={handlePause}
-            >
-              暂停
-            </Button>
-          ) : null}
-
           {canCancel ? (
             <Button
               variant="ghost"
@@ -871,7 +1185,11 @@ export default function BookDetailPage() {
           </div>
           <div>
             <dt>每章最低字数</dt>
-            <dd>{book.min_words_per_chapter === 0 ? "自动校验" : `${formatNumber(book.min_words_per_chapter)} 字`}</dd>
+            <dd>
+              {isAutoMinWords(book.target_words_per_chapter, book.min_words_per_chapter)
+                ? `自动校验（按每章目标字数的 80% 计算${book.min_words_per_chapter > 0 ? `，约 ${formatNumber(book.min_words_per_chapter)} 字` : ""}）`
+                : `${formatNumber(book.min_words_per_chapter)} 字（手动设置）`}
+            </dd>
           </div>
           <div>
             <dt>签约方式</dt>
@@ -929,7 +1247,9 @@ export default function BookDetailPage() {
                     <h2 className="overview-job-title">
                       任务 #{latestJob.id}
                       <Badge tone={latestJobStatus?.tone ?? "neutral"}>{latestJobStatus?.label ?? latestJob.status}</Badge>
-                      {latestJob.status === "running" && latestJob.pause_requested ? <Badge tone="neutral">正在暂停</Badge> : null}
+                      {latestJob.status === "running" && latestJob.pause_requested && !pendingCancel ? (
+                        <Badge tone="neutral">正在暂停</Badge>
+                      ) : null}
                     </h2>
                   </div>
                   <Link to={`/jobs/${latestJob.id}`} className="btn btn-secondary btn-sm">
@@ -957,7 +1277,7 @@ export default function BookDetailPage() {
 
             <PlanPreview
               plan={book.plan}
-              waitingApproval={waitingApproval}
+              waitingApproval={waitingApproval && !pendingCancel}
               approving={busyKey === "approve"}
               approveDisabled={anyBusy && busyKey !== "approve"}
               onApprove={handleApprove}
@@ -966,7 +1286,7 @@ export default function BookDetailPage() {
             <Card>
               <SectionTitle
                 title="章节概况"
-                description="已生成且通过字数校验的章节，才可以发布或加入发布队列。"
+                description="只有已完成写作（状态为「已生成」）的章节才可以发布或加入发布队列；字数校验通过只是完成写作的条件之一。"
                 action={
                   <Button variant="ghost" size="sm" onClick={() => setTab("chapters")}>
                     查看章节列表
@@ -1017,7 +1337,7 @@ export default function BookDetailPage() {
             <Card className="chapters-card">
               <SectionTitle
                 title="章节列表"
-                description="点击章节标题或「阅读」查看正文；通过字数校验的章节可以发布。"
+                description="点击章节标题或「阅读」查看正文；只有已完成写作的章节可以发布。"
                 action={
                   <div className="chapter-legend">
                     <Badge tone="success">已就绪 {readyCount}</Badge>
@@ -1029,15 +1349,9 @@ export default function BookDetailPage() {
               {chapters.length === 0 ? (
                 <EmptyState
                   icon={BookOpenText}
-                  title="还没有章节"
-                  description="启动写作任务并确认规划后，章节会按顺序生成，并逐章显示在这里。"
-                  action={
-                    waitingApproval ? null : (
-                      <Button variant="primary" size="sm" icon={Play} onClick={handleStart} disabled={anyBusy}>
-                        启动写作任务
-                      </Button>
-                    )
-                  }
+                  title={emptyChaptersState.title}
+                  description={emptyChaptersState.description}
+                  action={emptyChaptersState.action}
                 />
               ) : (
                 <>
@@ -1142,7 +1456,7 @@ export default function BookDetailPage() {
                 <p className="eyebrow">批量操作</p>
                 <h2 className="publish-card-title">发布可发布章节</h2>
                 <p className="publish-batch-desc">
-                  将已通过字数校验、尚未进入发布队列的章节一次性提交到发布队列。已发布、发布中、发布失败或需人工核对的章节不会包含在内。
+                  将已完成写作、尚未进入发布队列的章节一次性提交到发布队列。已发布、发布中、发布失败或需人工核对的章节不会包含在内。
                 </p>
                 <div className="batch-publish-foot">
                   <Button
@@ -1169,7 +1483,7 @@ export default function BookDetailPage() {
               </div>
               <div className="mini-stat">
                 <span>发布中</span>
-                <strong>{activePublishCount}<small> 章</small></strong>
+                <strong>{queuedOrPublishingCount}<small> 章</small></strong>
               </div>
               <div className={`mini-stat ${attentionCount > 0 ? "mini-stat-warn" : ""}`.trim()}>
                 <span>发布异常</span>
@@ -1192,8 +1506,8 @@ export default function BookDetailPage() {
                   title="还没有发布记录"
                   description={
                     readyCount > 0
-                      ? "已有章节通过字数校验，可以在上方批量发布，或到「章节」中逐章发布。"
-                      : "章节生成并通过字数校验后，发布记录会显示在这里。"
+                      ? "已有章节完成写作，可以在上方批量发布，或到「章节」中逐章发布。"
+                      : "章节完成写作后，发布记录会显示在这里。"
                   }
                 />
               ) : (
@@ -1365,7 +1679,14 @@ export default function BookDetailPage() {
                 <li>如果确认章节尚未发布，再勾选下方确认项并重试。</li>
               </ul>
             </div>
-            {attentionError ? <Alert tone="danger" title="重试发布失败">{attentionError}</Alert> : null}
+            {attentionError ? (
+              <Alert tone="danger" title={attentionUnknown ? "重试结果未确认" : "重试发布失败"}>
+                <p>{attentionError}</p>
+                {attentionUnknown ? (
+                  <p className="alert-note">请先关闭本窗口查看刷新后的发布状态，并到番茄平台核对是否已产生发布记录，再决定是否重试。</p>
+                ) : null}
+              </Alert>
+            ) : null}
             <div className="attention-ack">
               <Checkbox
                 label="我已在番茄平台核对，确认这一章尚未发布"
@@ -1383,11 +1704,19 @@ export default function BookDetailPage() {
       <Dialog
         open={confirmKind !== null}
         onClose={closeConfirm}
-        title={confirmKind === "delete" ? "删除这本书？" : "取消当前写作任务？"}
+        title={
+          confirmKind === "delete"
+            ? "删除这本书？"
+            : cancelImmediate
+              ? "取消当前写作任务？"
+              : "提交取消请求？"
+        }
         description={
           confirmKind === "delete"
             ? "删除后无法恢复，请确认你不再需要这本书及其记录。"
-            : "取消后任务会停止继续推进，请确认是否现在停止。"
+            : cancelImmediate
+              ? "提交后任务会立即取消，请确认是否继续。"
+              : "提交后只会请求取消：任务会在当前步骤完成后停止，正在执行的步骤不会被打断。"
         }
         size="sm"
         footer={
@@ -1399,10 +1728,12 @@ export default function BookDetailPage() {
               variant="danger"
               icon={confirmKind === "delete" ? Trash : Stop}
               loading={busyKey === confirmKind}
-              busyLabel={confirmKind === "delete" ? "正在删除…" : "正在取消…"}
+              busyLabel={
+                confirmKind === "delete" ? "正在删除…" : cancelImmediate ? "正在取消…" : "正在提交取消请求…"
+              }
               onClick={() => void handleConfirm()}
             >
-              {confirmKind === "delete" ? "确认删除书籍" : "确认取消任务"}
+              {confirmKind === "delete" ? "确认删除书籍" : cancelImmediate ? "确认取消任务" : "提交取消请求"}
             </Button>
           </>
         }
@@ -1412,20 +1743,40 @@ export default function BookDetailPage() {
             <Alert tone="danger" title={`将删除《${book.title}》`}>
               这本书的规划、章节正文、任务记录与发布记录都会一并删除，且无法恢复。如果任务仍在进行，建议先取消任务。
             </Alert>
-            {confirmError ? <Alert tone="danger" title="未能删除书籍">{confirmError}</Alert> : null}
+            {confirmError ? (
+              <Alert tone="danger" title={confirmUnknown ? "删除结果未确认" : "未能删除书籍"}>
+                <p>{confirmError}</p>
+                {confirmUnknown ? (
+                  <p className="alert-note">请刷新书籍列表核对这本书是否仍然存在，再决定是否重试；不要重复提交删除。</p>
+                ) : null}
+              </Alert>
+            ) : null}
             <p className="dialog-explain">如果只是暂时不想继续，可以关闭对话框，在页面顶部选择「暂停写作」或「取消任务」。</p>
           </div>
         ) : (
           <div className="dialog-stack">
-            <Alert tone="warning" title="取消任务会停止当前写作">
-              取消后，当前正在执行的步骤不会继续，已经完成的章节与已生成的规划会保留。此操作不可撤销；之后可以重新启动新的写作任务。
-            </Alert>
+            {cancelImmediate ? (
+              <Alert tone="warning" title="提交后任务会立即取消">
+                任务尚未开始执行或已暂停/等待确认，确认取消后会直接进入「已取消」状态。已经完成的章节与已生成的规划会保留；之后可以重新启动新的写作任务。
+              </Alert>
+            ) : (
+              <Alert tone="warning" title="取消请求不会中断正在执行的步骤">
+                提交取消请求后，任务会在当前正在执行的步骤完成后停止。已经发出的步骤（例如模型调用或正在进行的发布）不会被中断，可能仍会完成；任务进入「已取消」前会一直显示「正在停止」。已经完成的章节与已生成的规划会保留。此操作不可撤销；之后可以重新启动新的写作任务。
+              </Alert>
+            )}
             {latestJob ? (
               <p className="dialog-explain">
                 当前任务：<strong>任务 #{latestJob.id}</strong> · {latestJobStatus?.label} · {stageLabel(latestJob.current_stage)}
               </p>
             ) : null}
-            {confirmError ? <Alert tone="danger" title="未能取消任务">{confirmError}</Alert> : null}
+            {confirmError ? (
+              <Alert tone="danger" title={confirmUnknown ? "取消结果未确认" : "未能提交取消请求"}>
+                <p>{confirmError}</p>
+                {confirmUnknown ? (
+                  <p className="alert-note">请先查看刷新后的任务状态，确认任务是否已收到取消请求，再决定是否重试。</p>
+                ) : null}
+              </Alert>
+            ) : null}
           </div>
         )}
       </Dialog>

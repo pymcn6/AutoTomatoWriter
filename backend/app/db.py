@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Generator
+from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import get_settings
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_JOB_SQL = "('queued', 'running', 'waiting_approval', 'paused')"
 
 
 class Base(DeclarativeBase):
@@ -35,6 +42,18 @@ def make_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
 
 
+def begin_write(db: Session) -> None:
+    """在 SQLite 上取得写锁后再读取受保护状态，避免检查与写入之间被领取/删除抢占。"""
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        if db.in_transaction():
+            db.rollback()
+        return
+    if db.in_transaction():
+        db.rollback()
+    db.execute(text("BEGIN IMMEDIATE"))
+
+
 engine = make_engine(get_settings())
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
 
@@ -50,4 +69,146 @@ def get_db() -> Generator[Session, None, None]:
 def init_db(bind: Engine | None = None) -> None:
     from . import models  # noqa: F401
 
-    Base.metadata.create_all(bind=bind or engine)
+    target = bind or engine
+    Base.metadata.create_all(bind=target)
+    if target.dialect.name != "sqlite":
+        return
+    _ensure_security_columns(target)
+    _backfill_plan_hashes(target)
+    _install_active_job_guard(target)
+
+
+def _ensure_security_columns(bind: Engine) -> None:
+    """为已有 SQLite 数据库补充可空的安全字段；重复执行无副作用。"""
+    inspector = inspect(bind)
+    tables = set(inspector.get_table_names())
+    columns = {
+        "books": ({"plan_input_hash"},),
+        "jobs": ({"plan_input_hash"},),
+    }
+    for table, (required,) in columns.items():
+        if table not in tables:
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name in sorted(required - existing):
+            try:
+                with bind.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} VARCHAR(64)"))
+                logger.info("数据库迁移：已为 %s 增加 %s", table, name)
+            except DBAPIError as exc:
+                # 多进程同时启动时另一个进程可能已完成同一迁移。
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+
+
+def _backfill_plan_hashes(bind: Engine) -> None:
+    """升级旧库时，把结构完整的既有规划锚定到当前输入摘要，之后所有修改都会使其失效。"""
+    from . import models
+
+    with Session(bind) as db:
+        changed = False
+        books = db.scalars(
+            select(models.Book).where(
+                models.Book.plan_input_hash.is_(None),
+                models.Book.outline_json.is_not(None),
+            )
+        ).all()
+        for book in books:
+            numbers = models.planned_chapter_numbers(book)
+            if numbers == list(range(1, int(book.total_chapters or 0) + 1)):
+                book.plan_input_hash = models.plan_input_digest(book)
+                changed = True
+        if changed:
+            db.flush()
+        jobs = db.scalars(
+            select(models.Job).where(
+                models.Job.plan_approved.is_(True),
+                models.Job.plan_input_hash.is_(None),
+            )
+        ).all()
+        for job in jobs:
+            book = db.get(models.Book, job.book_id)
+            if (
+                book is not None
+                and book.plan_approved
+                and book.plan_input_hash
+                and models.plan_is_current(book)
+            ):
+                job.plan_input_hash = book.plan_input_hash
+                changed = True
+        if changed:
+            db.commit()
+
+
+def _install_active_job_guard(bind: Engine) -> None:
+    """安装每书至多一个活动任务的唯一索引；发现历史重复时保留一个并取消其余。"""
+    from . import models
+
+    with bind.connect() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                text(
+                    "SELECT book_id, id, status FROM jobs "
+                    f"WHERE status IN {_ACTIVE_JOB_SQL} "
+                    "ORDER BY book_id ASC, CASE status "
+                    "WHEN 'running' THEN 0 WHEN 'paused' THEN 1 "
+                    "WHEN 'waiting_approval' THEN 2 ELSE 3 END, id ASC"
+                )
+            ).mappings().all()
+            seen: set[int] = set()
+            kept: dict[int, int] = {}
+            duplicates: list[tuple[int, int, str]] = []
+            for row in rows:
+                book_id = int(row["book_id"])
+                if book_id not in seen:
+                    seen.add(book_id)
+                    kept[book_id] = int(row["id"])
+                else:
+                    duplicates.append((int(row["id"]), book_id, str(row["status"])))
+            now = models.utcnow()
+            for job_id, book_id, _old_status in duplicates:
+                message = (
+                    f"数据库升级发现同一作品存在多个活动任务；保留任务 #{kept[book_id]}，"
+                    f"本重复任务 #{job_id} 已取消。请核对后按需重新创建任务。"
+                )
+                conn.execute(
+                    text(
+                        "UPDATE jobs SET status='cancelled', cancel_requested=1, "
+                        "pause_requested=0, current_stage='重复活动任务已清理', "
+                        "error_code='DUPLICATE_ACTIVE_JOB', error_message=:message, "
+                        "finished_at=:now, updated_at=:now WHERE id=:id"
+                    ),
+                    {"message": message, "now": now, "id": job_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO job_events "
+                        "(job_id, chapter_number, level, step, message, created_at) "
+                        "VALUES (:job_id, NULL, 'warning', 'system', :message, :now)"
+                    ),
+                    {"job_id": job_id, "message": message, "now": now},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE publications SET status='cancelled', "
+                        "error_code='DUPLICATE_ACTIVE_JOB', error_message=:message, "
+                        "finished_at=:now, updated_at=:now "
+                        "WHERE job_id=:job_id AND status='queued'"
+                    ),
+                    {"job_id": job_id, "message": message, "now": now},
+                )
+            if duplicates:
+                logger.warning(
+                    "数据库升级：清理了 %s 个重复活动任务（涉及 %s 本书）",
+                    len(duplicates),
+                    len({book_id for _, book_id, _ in duplicates}),
+                )
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_book "
+                f"ON jobs (book_id) WHERE status IN {_ACTIVE_JOB_SQL}"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise

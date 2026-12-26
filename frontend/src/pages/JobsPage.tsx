@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowClockwise,
@@ -27,6 +27,7 @@ import {
 import {
   formatDateTime,
   isActiveJob,
+  isCancelPending,
   jobStatusMeta,
   stageLabel,
 } from "../utils";
@@ -42,21 +43,23 @@ export default function JobsPage() {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const requestSeqRef = useRef(0);
 
   const loadJobs = useCallback(
     async (targetScope: Scope, { signal, silent = false }: { signal?: AbortSignal; silent?: boolean } = {}) => {
+      const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const data = await api.getJobs(targetScope, 80, signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         setJobs(Array.isArray(data) ? data : []);
         setError(null);
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
         setError(getErrorMessage(err, "未能加载任务列表，请稍后重试。"));
         if (!silent) setJobs([]);
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
       }
     },
     [],
@@ -67,7 +70,11 @@ export default function JobsPage() {
     setJobs([]);
     setError(null);
     void loadJobs(scope, { signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 卸载或切换作用域后，旧请求（含静默轮询与手动刷新）不得再写入状态。
+      requestSeqRef.current += 1;
+    };
   }, [scope, reloadKey, loadJobs]);
 
   const hasPollingJob = jobs.some((job) => POLLING_JOB_STATUSES.includes(job.status));
@@ -182,16 +189,17 @@ export default function JobsPage() {
             ) : null}
             <ul className="job-list">
               {jobs.map((job) => {
-                const status = jobStatusMeta(job.status);
-                const pendingCancel = job.cancel_requested && !["cancelled", "completed", "failed"].includes(job.status);
+                const status = jobStatusMeta(job.status, job.cancel_requested);
+                const pendingCancel = isCancelPending(job);
                 return (
                   <li key={job.id} className={`job-row job-row-${status.tone}`}>
                     <div className="job-row-main">
                       <div className="job-row-heading">
                         <span className="job-number">任务 #{job.id}</span>
                         <Badge tone={status.tone} dot>{status.label}</Badge>
-                        {job.status === "running" && job.pause_requested ? <Badge tone="neutral">正在暂停</Badge> : null}
-                        {pendingCancel ? <Badge tone="warning">正在取消</Badge> : null}
+                        {job.status === "running" && job.pause_requested && !pendingCancel ? (
+                          <Badge tone="neutral">正在暂停</Badge>
+                        ) : null}
                         {job.error_code ? <Badge tone="danger">{job.error_code}</Badge> : null}
                       </div>
                       <h2 className="job-row-title">

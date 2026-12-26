@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -14,7 +14,9 @@ import {
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type BookDetail,
+  type Job,
   type JobDetail,
   type JobEvent,
 } from "../api";
@@ -34,6 +36,7 @@ import {
 } from "../ui";
 import {
   formatDateTime,
+  isCancelPending,
   jobStatusMeta,
   resolveBookProgress,
   stageLabel,
@@ -82,6 +85,8 @@ export default function JobDetailPage() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [confirmUnknown, setConfirmUnknown] = useState(false);
+  const requestSeqRef = useRef(0);
 
   const loadJob = useCallback(
     async ({ signal, silent = false }: { signal?: AbortSignal; silent?: boolean } = {}) => {
@@ -91,30 +96,31 @@ export default function JobDetailPage() {
         setLoading(false);
         return;
       }
+      const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const data = await api.getJob(jobId, signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         setJob(data);
         setError(null);
 
         // 任务详情返回后，再尽力读取所属书籍，用于展示真实的章节进度。
         try {
           const bookData = await api.getBook(data.book_id, signal);
-          if (!signal?.aborted) setBook(bookData);
+          if (!signal?.aborted && seq === requestSeqRef.current) setBook(bookData);
         } catch (bookErr) {
-          if (isAbortError(bookErr) || signal?.aborted) return;
+          if (isAbortError(bookErr) || signal?.aborted || seq !== requestSeqRef.current) return;
           if (!silent) setBook(null);
         }
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
         setError(getErrorMessage(err, "未能加载任务详情，请稍后重试。"));
         if (!silent) {
           setJob(null);
           setBook(null);
         }
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
       }
     },
     [jobId, validId],
@@ -126,7 +132,10 @@ export default function JobDetailPage() {
     setBook(null);
     setError(null);
     void loadJob({ signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      requestSeqRef.current += 1;
+    };
   }, [loadJob, reloadKey]);
 
   const pollingActive = Boolean(job && POLLING_JOB_STATUSES.includes(job.status));
@@ -138,10 +147,25 @@ export default function JobDetailPage() {
     return () => window.clearInterval(timer);
   }, [pollingActive, loadJob]);
 
-  const runAction = async (key: string, action: () => Promise<unknown>, successMessage: string) => {
+  const applyJobUpdate = (updated: Job) => {
+    setJob((previous) => {
+      if (!previous || previous.id !== updated.id) return previous;
+      return { ...previous, ...updated, events: previous.events };
+    });
+  };
+
+  const runAction = async <T,>(
+    key: string,
+    action: () => Promise<T>,
+    successMessage: string,
+    apply?: (result: T) => void,
+  ) => {
     setBusyKey(key);
+    // 写请求发出后，之前已在途的轮询/读取响应一律作废，避免旧快照回退新状态。
+    requestSeqRef.current += 1;
     try {
-      await action();
+      const result = await action();
+      apply?.(result);
       toast.success(successMessage);
       await loadJob({ silent: true });
     } catch (err) {
@@ -185,11 +209,17 @@ export default function JobDetailPage() {
     );
   }
 
-  const status = jobStatusMeta(job.status);
+  const pendingCancel = isCancelPending(job);
+  const cancelImmediate = ["queued", "waiting_approval", "paused"].includes(job.status);
+  const status = jobStatusMeta(job.status, job.cancel_requested);
   const anyBusy = busyKey !== null;
-  const pauseRequested = Boolean(job.pause_requested && ["queued", "running"].includes(job.status));
-  const canPause = ["queued", "running", "waiting_approval"].includes(job.status) && !job.pause_requested;
-  const canCancel = ["queued", "running", "waiting_approval", "paused"].includes(job.status);
+  const pauseRequested = Boolean(
+    job.pause_requested && ["queued", "running"].includes(job.status) && !pendingCancel,
+  );
+  // 后端只允许 queued / running 暂停；waiting_approval 点击必 409，因此不显示暂停。
+  const canPause = ["queued", "running"].includes(job.status) && !job.pause_requested && !job.cancel_requested;
+  const canCancel =
+    ["queued", "running", "waiting_approval", "paused"].includes(job.status) && !pendingCancel;
   const isWaitingApproval = job.status === "waiting_approval";
   const isPaused = job.status === "paused";
   const progress = book && book.id === job.book_id ? resolveBookProgress(book, book.chapters ?? []) : null;
@@ -198,36 +228,62 @@ export default function JobDetailPage() {
 
   const handleApprove = () => {
     if (anyBusy) return;
-    void runAction("approve", () => api.approveJobPlan(job.id), "已确认规划，写作任务继续。");
+    void runAction(
+      "approve",
+      () => api.approveJobPlan(job.id),
+      "已确认规划，写作任务继续。",
+      applyJobUpdate,
+    );
   };
   const handlePause = () => {
     if (anyBusy) return;
-    void runAction("pause", () => api.pauseJob(job.id), "已请求暂停，当前步骤结束后任务会停下。");
+    void runAction(
+      "pause",
+      () => api.pauseJob(job.id),
+      "已请求暂停，当前步骤结束后任务会停下。",
+      applyJobUpdate,
+    );
   };
   const handleResume = () => {
     if (anyBusy) return;
-    void runAction("resume", () => api.resumeJob(job.id), "任务已继续。");
+    void runAction("resume", () => api.resumeJob(job.id), "任务已继续。", applyJobUpdate);
   };
   const openCancel = () => {
     setConfirmError(null);
+    setConfirmUnknown(false);
     setConfirmOpen(true);
   };
   const closeCancel = () => {
     if (busyKey === "cancel") return;
     setConfirmOpen(false);
     setConfirmError(null);
+    setConfirmUnknown(false);
   };
   const handleCancel = async () => {
     if (anyBusy) return;
     setBusyKey("cancel");
     setConfirmError(null);
+    setConfirmUnknown(false);
+    requestSeqRef.current += 1;
     try {
-      await api.cancelJob(job.id);
-      toast.success("任务已取消，已完成的章节与规划会保留。");
+      const updated = await api.cancelJob(job.id);
+      applyJobUpdate(updated);
       setConfirmOpen(false);
+      if (updated.status === "cancelled") {
+        toast.success("任务已取消，已完成的章节与规划会保留。");
+      } else if (updated.status === "running" || updated.status === "queued") {
+        // running 任务的后端取消只是设置 cancel_requested，必须等终态才能说“已取消”。
+        toast.info("已请求取消：当前步骤完成后停止，已经发出的步骤不会被中断。");
+      } else if (updated.status === "completed" || updated.status === "failed") {
+        toast.info("任务已结束，未能再取消；页面已刷新为最新状态。");
+      } else {
+        toast.info("已提交取消请求，请以任务最新状态为准。");
+      }
       await loadJob({ silent: true });
     } catch (err) {
-      setConfirmError(getErrorMessage(err, "取消任务失败，请稍后重试。"));
+      setConfirmError(getErrorMessage(err, "提交取消请求失败，请稍后重试。"));
+      setConfirmUnknown(isUnknownOutcome(err));
+      await loadJob({ silent: true });
     } finally {
       setBusyKey(null);
     }
@@ -241,7 +297,11 @@ export default function JobDetailPage() {
           返回任务列表
         </Link>
         <span className="topline-note">
-          {pollingActive ? "任务进行中，每 4 秒自动刷新" : "任务已不在运行中"}
+          {pollingActive
+            ? pendingCancel
+              ? "任务正在停止，每 4 秒自动刷新"
+              : "任务进行中，每 4 秒自动刷新"
+            : "任务已不在运行中"}
         </span>
       </div>
 
@@ -279,9 +339,6 @@ export default function JobDetailPage() {
             <div className="badge-row">
               <Badge tone={status.tone} dot>{status.label}</Badge>
               {pauseRequested ? <Badge tone="neutral">正在暂停</Badge> : null}
-              {job.cancel_requested && !["cancelled", "completed", "failed"].includes(job.status) ? (
-                <Badge tone="warning">正在取消</Badge>
-              ) : null}
               {!job.plan_approved && ["planning", "waiting_approval", "running", "queued"].includes(job.status) ? (
                 <Badge tone="neutral">规划尚未确认</Badge>
               ) : null}
@@ -295,7 +352,7 @@ export default function JobDetailPage() {
           </div>
 
           <div className="job-detail-actions" aria-label="任务操作">
-            {isWaitingApproval ? (
+            {isWaitingApproval && !pendingCancel ? (
               <Button
                 variant="primary"
                 icon={CheckCircle}
@@ -307,7 +364,7 @@ export default function JobDetailPage() {
                 确认规划并继续
               </Button>
             ) : null}
-            {isPaused ? (
+            {isPaused && !pendingCancel ? (
               <Button
                 variant="primary"
                 icon={Play}
@@ -321,7 +378,7 @@ export default function JobDetailPage() {
             ) : null}
             {canPause ? (
               <Button
-                variant={isWaitingApproval ? "secondary" : "primary"}
+                variant="primary"
                 icon={Pause}
                 loading={busyKey === "pause"}
                 busyLabel="正在请求暂停…"
@@ -334,6 +391,11 @@ export default function JobDetailPage() {
             {pauseRequested ? (
               <Button variant="secondary" icon={Pause} disabled>
                 已请求暂停，正在收尾
+              </Button>
+            ) : null}
+            {pendingCancel ? (
+              <Button variant="secondary" icon={Stop} disabled>
+                已请求取消，当前步骤完成后停止
               </Button>
             ) : null}
             <Link to={`/books/${job.book_id}`} className="btn btn-secondary btn-md">
@@ -359,7 +421,15 @@ export default function JobDetailPage() {
             当前步骤完成后，任务会进入暂停状态。届时可在此页面或所属书籍页面继续任务。
           </Alert>
         ) : null}
-        {isPaused ? (
+        {pendingCancel ? (
+          <Alert tone="warning" title="已请求取消，正在停止">
+            <p>
+              提交取消请求后，任务会在当前正在执行的步骤完成后停止。已经发出的步骤（例如模型调用或正在进行的发布）不会被中断，可能仍会完成；任务进入「已取消」前会一直显示「正在停止」。
+            </p>
+            <p className="alert-note">已经完成的章节与已生成的规划会保留。停止完成前请不要删除书籍或更换账号。</p>
+          </Alert>
+        ) : null}
+        {isPaused && !pendingCancel ? (
           <Alert tone="warning" title="任务已暂停">
             任务已停下，已完成的章节会保留。确认设定与规划无误后，点击「继续任务」即可恢复写作。
           </Alert>
@@ -491,8 +561,12 @@ export default function JobDetailPage() {
       <Dialog
         open={confirmOpen}
         onClose={closeCancel}
-        title="取消这个写作任务？"
-        description="取消后任务会停止继续推进，请确认是否现在停止。"
+        title={cancelImmediate ? "取消这个写作任务？" : "提交取消请求？"}
+        description={
+          cancelImmediate
+            ? "提交后任务会立即取消，请确认是否继续。"
+            : "提交后只会请求取消：任务会在当前步骤完成后停止，正在执行的步骤不会被打断。"
+        }
         size="sm"
         footer={
           <>
@@ -503,22 +577,35 @@ export default function JobDetailPage() {
               variant="danger"
               icon={Stop}
               loading={busyKey === "cancel"}
-              busyLabel="正在取消…"
+              busyLabel={cancelImmediate ? "正在取消…" : "正在提交取消请求…"}
               onClick={() => void handleCancel()}
             >
-              确认取消任务
+              {cancelImmediate ? "确认取消任务" : "提交取消请求"}
             </Button>
           </>
         }
       >
         <div className="dialog-stack">
-          <Alert tone="warning" title="取消任务会停止当前写作">
-            取消后，当前正在执行的步骤不会继续，已经完成的章节与已生成的规划会保留。此操作不可撤销；之后可以到所属书籍页面重新启动新的写作任务。
-          </Alert>
+          {cancelImmediate ? (
+            <Alert tone="warning" title="提交后任务会立即取消">
+              任务尚未开始执行或已暂停/等待确认，确认取消后会直接进入「已取消」状态。已经完成的章节与已生成的规划会保留；之后可以到所属书籍页面重新启动新的写作任务。
+            </Alert>
+          ) : (
+            <Alert tone="warning" title="取消请求不会中断正在执行的步骤">
+              提交取消请求后，任务会在当前正在执行的步骤完成后停止。已经发出的步骤（例如模型调用或正在进行的发布）不会被中断，可能仍会完成；任务进入「已取消」前会一直显示「正在停止」。已经完成的章节与已生成的规划会保留。此操作不可撤销；之后可以到所属书籍页面重新启动新的写作任务。
+            </Alert>
+          )}
           <p className="dialog-explain">
             当前任务：<strong>任务 #{job.id}</strong> · {bookTitle} · {status.label} · {stageLabel(job.current_stage)}
           </p>
-          {confirmError ? <Alert tone="danger" title="未能取消任务">{confirmError}</Alert> : null}
+          {confirmError ? (
+            <Alert tone="danger" title={confirmUnknown ? "取消结果未确认" : "未能取消任务"}>
+              <p>{confirmError}</p>
+              {confirmUnknown ? (
+                <p className="alert-note">请先查看刷新后的任务状态，确认任务是否已收到取消请求，再决定是否重试。</p>
+              ) : null}
+            </Alert>
+          ) : null}
         </div>
       </Dialog>
 

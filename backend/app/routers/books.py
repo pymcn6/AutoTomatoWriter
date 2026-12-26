@@ -6,12 +6,23 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..constants import ACTIVE_JOB_STATUSES, ROLES
+from ..db import begin_write
 from ..deps import get_app_settings, get_db, require_ready_principal
 from ..errors import ApiError
-from ..models import Book, Chapter, Job, JobEvent, Publication, utcnow
+from ..models import (
+    PLAN_INPUT_FIELDS,
+    Book,
+    Chapter,
+    Job,
+    JobEvent,
+    Publication,
+    plan_is_current,
+    utcnow,
+)
 from ..schemas import BookInput, BookUpdate
 from ..serializers import (
     book_detail,
@@ -60,6 +71,78 @@ def _ensure_no_active_job(db: Session, book: Book) -> None:
             "JOB_ACTIVE",
             "该作品有进行中的任务，请先等待任务完成或取消任务后再操作。",
         )
+
+
+def _publications_for_book(db: Session, book_id: int) -> list[Publication]:
+    return list(
+        db.scalars(
+            select(Publication)
+            .where(Publication.book_id == book_id)
+            .order_by(Publication.id.asc())
+        ).all()
+    )
+
+
+def _ensure_no_patch_blocking_publication(
+    db: Session, book: Book, *, content_change: bool
+) -> None:
+    publications = _publications_for_book(db, book.id)
+    if any(pub.status in ("queued", "publishing") for pub in publications):
+        raise ApiError(
+            409,
+            "PUBLICATION_ACTIVE",
+            "该作品有排队中或发布中的发布记录，请等待发布结果后再修改作品设置。",
+        )
+    if any(pub.status == "needs_attention" for pub in publications):
+        raise ApiError(
+            409,
+            "PUBLICATION_NEEDS_ATTENTION",
+            "该作品有结果待核对的发布记录，请先到番茄作家后台核对并处理后再修改作品设置。",
+        )
+    if content_change and (
+        book.fanqie_book_id
+        or any(
+            pub.status == "published" or pub.fanqie_item_id or pub.volume_id
+            for pub in publications
+        )
+    ):
+        raise ApiError(
+            409,
+            "BOOK_HAS_PUBLISHED_CHAPTERS",
+            "作品已有远端发布记录。修改书名、设定、章数等正文相关设置会使本地内容与远端不一致，"
+            "当前不能修改；请先保留已发布记录并按需新建作品。",
+        )
+
+
+def _invalidate_book_content(db: Session, book: Book) -> None:
+    """作废旧规划与旧章节，确保新任务只能按新输入重新规划和写作。"""
+    had_content = bool(
+        book.outline_json
+        or book.plan_input_hash
+        or book.writing_plan_json
+        or book.calendar_json
+        or book.chapters
+    )
+    for chapter in list(book.chapters):
+        db.delete(chapter)
+    db.flush()
+    db.expire(book, ["chapters"])
+    book.plan_approved = False
+    book.plan_input_hash = None
+    for old_job in list(book.jobs):
+        old_job.plan_approved = False
+        old_job.plan_input_hash = None
+    book.outline_json = None
+    book.writing_plan_json = None
+    book.calendar_json = None
+    book.plan_md = ""
+    book.outline_md = ""
+    book.characters_md = ""
+    book.style_md = ""
+    book.style_calibration_md = ""
+    if had_content:
+        book.status = "draft"
+        book.completed_at = None
 
 
 def _add_event(
@@ -118,6 +201,7 @@ def update_book(
     payload: BookUpdate,
     db: Session = Depends(get_db),
 ) -> dict:
+    begin_write(db)
     book = _book_or_404(db, book_id)
     _ensure_no_active_job(db, book)
     fields = {
@@ -133,12 +217,12 @@ def update_book(
         requested = int(fields["min_words_per_chapter"])
         if requested == 0:
             new_min = int(target * 0.8)
-        elif requested < 1000 or requested > target:
+        elif requested > target:
             raise ApiError(
                 400,
                 "INVALID_WORD_COUNT",
                 "每章最低字数必须为 0（按目标字数的 80% 自动计算），"
-                "或在 1000 到每章目标字数之间。",
+                "或不能高于每章目标字数。",
             )
         else:
             new_min = requested
@@ -158,11 +242,19 @@ def update_book(
             {"id": str(item["id"]), "name": str(item.get("name", ""))}
             for item in fields["platform_labels"]
         ]
+    content_change = any(
+        key in fields and getattr(book, key) != fields[key]
+        for key in PLAN_INPUT_FIELDS
+    )
+    _ensure_no_patch_blocking_publication(db, book, content_change=content_change)
     for key, value in fields.items():
         setattr(book, key, value)
+    if content_change:
+        _invalidate_book_content(db, book)
     book.updated_at = utcnow()
     db.commit()
     db.refresh(book)
+    db.expire(book, ["chapters"])
     return book_detail(db, book)
 
 
@@ -172,8 +264,34 @@ def delete_book(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    begin_write(db)
     book = _book_or_404(db, book_id)
     _ensure_no_active_job(db, book)
+    publications = _publications_for_book(db, book.id)
+    if any(pub.status in ("queued", "publishing") for pub in publications):
+        raise ApiError(
+            409,
+            "PUBLICATION_ACTIVE",
+            "该作品有排队中或发布中的发布记录，可能已经或正在操作远端，当前不能删除。",
+        )
+    if any(pub.status == "needs_attention" for pub in publications):
+        raise ApiError(
+            409,
+            "PUBLICATION_NEEDS_ATTENTION",
+            "该作品有发布结果待人工核对的记录，请先核对远端状态并处理后再删除。",
+        )
+    if (
+        book.fanqie_book_id
+        or any(
+            pub.status == "published" or pub.fanqie_item_id or pub.volume_id
+            for pub in publications
+        )
+    ):
+        raise ApiError(
+            409,
+            "PUBLICATION_EXISTS",
+            "该作品已经产生远端发布记录，删除本地作品会丢失远端作品/章节对应关系，当前不能删除。",
+        )
     settings = get_app_settings(request)
     db.delete(book)
     db.commit()
@@ -208,6 +326,7 @@ def create_job(
     request: Request,
     db: Session = Depends(get_db),
 ) -> JSONResponse:
+    begin_write(db)
     book = _book_or_404(db, book_id)
     _ensure_no_active_job(db, book)
     missing = [
@@ -223,11 +342,16 @@ def create_job(
             + "、".join(missing)
             + "。",
         )
+    current_plan = plan_is_current(book)
+    approved = bool(book.plan_approved and current_plan)
+    if book.plan_approved and not current_plan:
+        book.plan_approved = False
     job = Job(
         book_id=book.id,
         status="queued",
         auto_publish=bool(book.auto_publish),
-        plan_approved=bool(book.plan_approved),
+        plan_approved=approved,
+        plan_input_hash=book.plan_input_hash if approved else None,
         current_stage="等待开始",
         pause_requested=False,
         cancel_requested=False,
@@ -235,7 +359,17 @@ def create_job(
     book.status = "queued"
     book.updated_at = utcnow()
     db.add(job)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if _has_active_job(db, book_id):
+            raise ApiError(
+                409,
+                "JOB_ACTIVE",
+                "该作品已有进行中的任务（并发创建已被数据库唯一约束拦截），请刷新后查看。",
+            )
+        raise ApiError(409, "JOB_CONFLICT", "任务创建发生并发冲突，请刷新后重试。")
     db.refresh(job)
     _wake_jobs(request)
     return JSONResponse(job_dict(job, book_title=book.title), status_code=201)
@@ -272,6 +406,7 @@ def get_job(job_id: int, db: Session = Depends(get_db)) -> dict:
 
 @router.post("/jobs/{job_id}/pause")
 def pause_job(job_id: int, db: Session = Depends(get_db)) -> dict:
+    begin_write(db)
     job = _job_or_404(db, job_id)
     now = utcnow()
     if job.status == "queued":
@@ -319,6 +454,7 @@ def pause_job(job_id: int, db: Session = Depends(get_db)) -> dict:
 
 @router.post("/jobs/{job_id}/resume")
 def resume_job(job_id: int, request: Request, db: Session = Depends(get_db)) -> dict:
+    begin_write(db)
     job = _job_or_404(db, job_id)
     if job.status != "paused":
         raise ApiError(409, "INVALID_JOB_STATE", "只有已暂停的任务可以继续。")
@@ -349,9 +485,22 @@ def resume_job(job_id: int, request: Request, db: Session = Depends(get_db)) -> 
 
 @router.post("/jobs/{job_id}/approve-plan")
 def approve_plan(job_id: int, request: Request, db: Session = Depends(get_db)) -> dict:
+    begin_write(db)
     job = _job_or_404(db, job_id)
     if job.status != "waiting_approval":
         raise ApiError(409, "INVALID_JOB_STATE", "只有等待确认规划的任务可以确认规划。")
+    book = db.get(Book, job.book_id)
+    if book is None or not plan_is_current(book):
+        job.plan_approved = False
+        job.plan_input_hash = None
+        if book is not None:
+            book.plan_approved = False
+        db.commit()
+        raise ApiError(
+            409,
+            "PLAN_STALE",
+            "规划对应的作品设定已变化或规划不完整，旧规划已失效，请取消本任务后重新启动。",
+        )
     now = utcnow()
     result = db.execute(
         update(Job)
@@ -359,17 +508,16 @@ def approve_plan(job_id: int, request: Request, db: Session = Depends(get_db)) -
         .values(
             status="queued",
             plan_approved=True,
+            plan_input_hash=book.plan_input_hash,
             current_stage="规划已确认，等待继续",
             updated_at=now,
         )
     )
     if not result.rowcount:
         raise ApiError(409, "INVALID_JOB_STATE", "任务状态已变化，请刷新后重试。")
-    book = db.get(Book, job.book_id)
-    if book is not None:
-        book.plan_approved = True
-        book.status = "queued"
-        book.updated_at = now
+    book.plan_approved = True
+    book.status = "queued"
+    book.updated_at = now
     _add_event(db, job_id, "info", "plan", "用户已确认规划，任务重新排队。")
     db.commit()
     job = _refresh_job(db, job_id)
@@ -380,6 +528,7 @@ def approve_plan(job_id: int, request: Request, db: Session = Depends(get_db)) -
 
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: int, db: Session = Depends(get_db)) -> dict:
+    begin_write(db)
     job = _job_or_404(db, job_id)
     now = utcnow()
     if job.status in ("queued", "waiting_approval", "paused"):
@@ -433,6 +582,17 @@ def cancel_job(job_id: int, db: Session = Depends(get_db)) -> dict:
         )
         if not result.rowcount:
             raise ApiError(409, "INVALID_JOB_STATE", "任务状态已变化，请刷新后重试。")
+        queued_pubs = db.scalars(
+            select(Publication).where(
+                Publication.job_id == job_id, Publication.status == "queued"
+            )
+        ).all()
+        for pub in queued_pubs:
+            pub.status = "cancelled"
+            pub.error_code = "JOB_CANCELLED"
+            pub.error_message = "任务已请求取消，尚未开始的发布未执行。"
+            pub.finished_at = now
+            pub.updated_at = now
         _add_event(
             db,
             job_id,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -10,8 +11,22 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings
 from .constants import ROLES
+from .db import begin_write
 from .errors import ServiceError
-from .models import Book, Chapter, Job, JobEvent, LLMModel, Publication, utcnow
+from .models import (
+    Book,
+    Chapter,
+    Job,
+    JobEvent,
+    LLMModel,
+    Publication,
+    PublicationReceipt,
+    chapter_in_current_plan,
+    plan_input_digest,
+    plan_is_current,
+    planned_chapter_numbers,
+    utcnow,
+)
 from .rules import RuleService, RuleSet
 from .services.fanqie import (
     FanqieAccountService,
@@ -116,6 +131,11 @@ class JobWorker:
         self._stopping = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self.active_job_id: int | None = None
+        # 等待发布结果的安全上限；测试可调小以验证卡死后的待核对处理。
+        self.publish_wait_timeout = 180.0
+        # 无进程持有结果时，周期性把超龄 publishing 转为待核对。
+        self.publication_stale_seconds = 300.0
+        self._unsettled_settlements: dict[int, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------ 生命周期
     async def start(self) -> None:
@@ -240,6 +260,7 @@ class JobWorker:
     async def _publication_loop(self) -> None:
         while not self._stopping:
             try:
+                self._recover_stale_publications()
                 pub_id = self._claim_next_publication()
                 if pub_id is None:
                     await self._wait_for_wake(self._pub_wake)
@@ -251,7 +272,15 @@ class JobWorker:
                 logger.exception("发布循环发生异常")
                 await asyncio.sleep(self.poll_interval)
 
-    def _cancel_queued_publications(self, db: Session, job_id: int, now: Any) -> None:
+    def _cancel_queued_publications(
+        self,
+        db: Session,
+        job_id: int,
+        now: Any,
+        *,
+        code: str = "JOB_CANCELLED",
+        message: str = "任务已取消，本次发布未执行。",
+    ) -> None:
         rows = db.scalars(
             select(Publication).where(
                 Publication.job_id == job_id, Publication.status == "queued"
@@ -259,13 +288,65 @@ class JobWorker:
         ).all()
         for pub in rows:
             pub.status = "cancelled"
-            pub.error_code = "JOB_CANCELLED"
-            pub.error_message = "任务已取消，本次发布未执行。"
+            pub.error_code = code
+            pub.error_message = message
             pub.finished_at = now
+            pub.updated_at = now
+
+    def _recover_stale_publications(self) -> int:
+        """进程内周期对账：长时间停留 publishing 的记录转人工核对，避免永久卡住。"""
+        # 先重放之前未能落盘的待核对结果（含远端 ID），避免瞬态 DB 故障留下永久 publishing。
+        for unsettled_id, settle_args in list(self._unsettled_settlements.items()):
+            self._settle_publication(unsettled_id, **settle_args)
+        recovered = 0
+        with self.session_factory() as db:
+            begin_write(db)
+            now = utcnow()
+            threshold = max(0.0, float(self.publication_stale_seconds))
+            rows = db.scalars(
+                select(Publication).where(Publication.status == "publishing")
+            ).all()
+            for pub in rows:
+                stamp = pub.started_at or pub.updated_at
+                if stamp is None:
+                    continue
+                age = (now - stamp).total_seconds()
+                if age < threshold:
+                    continue
+                pub.status = "needs_attention"
+                pub.error_code = "PUBLISH_STALE"
+                pub.error_message = (
+                    "发布长时间未写入最终结果，无法确认番茄是否已接收。"
+                    "请先到番茄作家后台核对章节状态，再确认重试。"
+                )
+                pub.finished_at = now
+                chapter = db.get(Chapter, pub.chapter_id)
+                self._record_receipt(
+                    db,
+                    publication_id=pub.id,
+                    book_id=pub.book_id,
+                    chapter_number=chapter.chapter_number if chapter is not None else None,
+                    job_id=pub.job_id,
+                    stage="reconcile",
+                    outcome="needs_attention",
+                    remote_book_id="",
+                    remote_item_id=pub.fanqie_item_id or "",
+                    volume_id=pub.volume_id or "",
+                    volume_name=pub.volume_name or "",
+                    detail="PUBLISH_STALE: 发布状态超时未落盘，已转为待人工核对。",
+                )
+                recovered += 1
+            if recovered:
+                db.commit()
+                logger.warning("已将 %s 条长期 publishing 的发布转为待人工核对", recovered)
+            else:
+                db.rollback()
+        return recovered
 
     def _claim_next_job(self) -> int | None:
         with self.session_factory() as db:
             while True:
+                begin_write(db)
                 job = db.scalar(
                     select(Job).where(Job.status == "queued").order_by(Job.id.asc()).limit(1)
                 )
@@ -283,16 +364,25 @@ class JobWorker:
                     self._cancel_queued_publications(db, job.id, now)
                     db.commit()
                     continue
+                current_plan = plan_is_current(book)
+                if job.plan_approved and not (
+                    current_plan
+                    and book.plan_approved
+                    and job.plan_input_hash == book.plan_input_hash
+                ):
+                    job.plan_approved = False
+                    job.plan_input_hash = None
+                if book.plan_approved and not current_plan:
+                    book.plan_approved = False
                 job.status = "running"
                 job.started_at = job.started_at or utcnow()
                 job.finished_at = None
                 job.error_code = None
                 job.error_message = None
                 job.pause_requested = False
-                job.plan_approved = bool(job.plan_approved or book.plan_approved)
                 book.status = (
                     "writing"
-                    if job.plan_approved and book.outline_json and len((book.outline_json or {}).get("chapters") or []) == book.total_chapters
+                    if job.plan_approved and current_plan and book.plan_approved
                     else "planning"
                 )
                 db.commit()
@@ -301,6 +391,7 @@ class JobWorker:
     def _claim_next_publication(self) -> int | None:
         with self.session_factory() as db:
             while True:
+                begin_write(db)
                 pub = db.scalar(
                     select(Publication)
                     .where(Publication.status == "queued")
@@ -310,13 +401,47 @@ class JobWorker:
                 if pub is None:
                     return None
                 chapter = db.get(Chapter, pub.chapter_id)
+                book = db.get(Book, pub.book_id)
                 job = db.get(Job, pub.job_id) if pub.job_id else None
                 now = utcnow()
+                if job is not None and (job.status == "cancelled" or job.cancel_requested):
+                    pub.status = "cancelled"
+                    pub.error_code = "JOB_CANCELLED"
+                    pub.error_message = "任务已取消或已请求取消，本次发布未执行。"
+                    pub.finished_at = now
+                    pub.updated_at = now
+                    db.commit()
+                    continue
+                if pub.job_id is not None and (job is None or job.status != "running"):
+                    pub.status = "cancelled"
+                    pub.error_code = "JOB_STOPPED"
+                    pub.error_message = "所属任务已不在运行状态，本次发布未执行。"
+                    pub.finished_at = now
+                    pub.updated_at = now
+                    db.commit()
+                    continue
+                if (
+                    book is None
+                    or chapter is None
+                    or chapter.book_id != book.id
+                    or pub.book_id != book.id
+                    or not book.plan_approved
+                    or not plan_is_current(book)
+                    or not chapter_in_current_plan(book, chapter.chapter_number)
+                ):
+                    pub.status = "cancelled"
+                    pub.error_code = "CHAPTER_NOT_IN_CURRENT_PLAN"
+                    pub.error_message = "章节不属于当前有效的已批准规划，本次发布未执行。"
+                    pub.finished_at = now
+                    pub.updated_at = now
+                    db.commit()
+                    continue
                 if chapter is None or chapter.status != "completed":
                     pub.status = "failed"
                     pub.error_code = "CHAPTER_NOT_READY"
                     pub.error_message = "章节尚未写完，无法发布。"
                     pub.finished_at = now
+                    pub.updated_at = now
                     if job is not None:
                         db.add(
                             JobEvent(
@@ -329,19 +454,13 @@ class JobWorker:
                         )
                     db.commit()
                     continue
-                if job is not None and job.status == "cancelled":
-                    pub.status = "cancelled"
-                    pub.error_code = "JOB_CANCELLED"
-                    pub.error_message = "任务已取消，本次发布未执行。"
-                    pub.finished_at = now
-                    db.commit()
-                    continue
                 pub.status = "publishing"
                 pub.attempts = int(pub.attempts or 0) + 1
                 pub.started_at = now
                 pub.finished_at = None
                 pub.error_code = None
                 pub.error_message = None
+                pub.updated_at = now
                 if job is not None and job.status == "running":
                     db.add(
                         JobEvent(
@@ -416,6 +535,14 @@ class JobWorker:
                 book = db.get(Book, job.book_id)
                 if book is not None:
                     book.status = "failed"
+                now = utcnow()
+                self._cancel_queued_publications(
+                    db,
+                    job_id,
+                    now,
+                    code="JOB_FAILED",
+                    message="任务已停止，尚未开始的发布未执行。",
+                )
                 db.add(
                     JobEvent(
                         job_id=job_id,
@@ -551,18 +678,36 @@ class JobWorker:
             state = self._checkpoint(job_id)
             if state:
                 return
+            cancel_seen = False
             with self.session_factory() as db:
                 job = db.get(Job, job_id)
                 if job is None or job.status != "running":
                     return
-                numbers = [
-                    int(value)
-                    for value in db.scalars(
-                        select(Chapter.chapter_number)
-                        .where(Chapter.book_id == job.book_id)
-                        .order_by(Chapter.chapter_number.asc())
-                    ).all()
-                ]
+                if job.cancel_requested:
+                    cancel_seen = True
+                    numbers = []
+                else:
+                    book = db.get(Book, job.book_id)
+                    if (
+                        book is None
+                        or not book.plan_approved
+                        or not plan_is_current(book)
+                    ):
+                        raise ServiceError(
+                            "PLAN_STALE",
+                            "当前规划已失效或未获批准，不能继续写作。",
+                            needs_attention=True,
+                        )
+                    numbers = planned_chapter_numbers(book)
+                    if numbers != list(range(1, int(book.total_chapters) + 1)):
+                        raise ServiceError(
+                            "PLAN_CHAPTER_MISMATCH",
+                            "规划章节集合不连续或与总章数不一致，不能继续写作。",
+                            needs_attention=True,
+                        )
+            if cancel_seen:
+                self._checkpoint(job_id)
+                return
             for number in numbers:
                 state = self._checkpoint(job_id)
                 if state:
@@ -588,28 +733,30 @@ class JobWorker:
             )
 
     async def _ensure_plan(self, job_id: int) -> bool:
+        invalidated_remote = False
         with self.session_factory() as db:
+            begin_write(db)
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return False
             book = db.get(Book, job.book_id)
             if book is None:
                 raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
-            outline = book.outline_json or {}
-            plan_ready = (
-                isinstance(outline, dict)
-                and len(outline.get("chapters") or []) == book.total_chapters
-            )
-            if plan_ready and job.plan_approved:
+            current_hash = plan_input_digest(book)
+            plan_current = plan_is_current(book)
+            if plan_current and job.plan_approved and job.plan_input_hash == current_hash:
                 if not book.plan_approved:
                     book.plan_approved = True
-                    db.commit()
+                db.commit()
                 return True
-            if plan_ready and not job.plan_approved:
+            if plan_current:
+                job.plan_approved = False
+                job.plan_input_hash = None
                 if book.pause_after_planning:
                     job.status = "waiting_approval"
                     job.current_stage = "规划已就绪，等待确认"
                     job.current_chapter = None
+                    book.plan_approved = False
                     book.status = "waiting_approval"
                     db.add(
                         JobEvent(
@@ -622,7 +769,10 @@ class JobWorker:
                     db.commit()
                     return False
                 job.plan_approved = True
+                job.plan_input_hash = current_hash
+                job.current_stage = "写作正文"
                 book.plan_approved = True
+                book.status = "writing"
                 db.add(
                     JobEvent(
                         job_id=job_id,
@@ -633,13 +783,56 @@ class JobWorker:
                 )
                 db.commit()
                 return True
+            # 规划缺失、结构不完整或与当前输入摘要不一致：旧规划/审批立即作废。
             job.plan_approved = False
+            job.plan_input_hash = None
             book.plan_approved = False
+            book.plan_input_hash = None
+            for old_job in list(book.jobs):
+                old_job.plan_approved = False
+                old_job.plan_input_hash = None
+            book.outline_json = None
+            book.writing_plan_json = None
+            book.calendar_json = None
+            book.plan_md = ""
+            book.outline_md = ""
+            book.characters_md = ""
+            book.style_md = ""
+            book.style_calibration_md = ""
             book.status = "planning"
             job.current_stage = "规划全书"
             job.current_chapter = None
-            db.commit()
+            unsafe = bool(book.fanqie_book_id)
+            if not unsafe:
+                pubs = db.scalars(
+                    select(Publication).where(Publication.book_id == book.id)
+                ).all()
+                unsafe = any(
+                    pub.status
+                    in ("queued", "publishing", "published", "needs_attention")
+                    or bool(pub.fanqie_item_id)
+                    or bool(pub.volume_id)
+                    for pub in pubs
+                )
+            if unsafe:
+                db.commit()
+                invalidated_remote = True
+            else:
+                # 仅在没有远端痕迹时重建章节，绝不为了重规划而删除已发布记录。
+                for row in list(book.chapters):
+                    db.delete(row)
+                db.flush()
+                db.expire(book, ["chapters"])
+                book.completed_at = None
+                db.commit()
             book_snapshot = book
+        if invalidated_remote:
+            raise ServiceError(
+                "PLAN_STALE_PUBLICATIONS",
+                "作品设定已变化或旧规划已失效，且该作品已有远端发布记录；旧规划已作废，"
+                "不会改写或自动发布旧章节。请先人工核对发布记录后处理。",
+                needs_attention=True,
+            )
 
         messages = planning_messages(book_snapshot, self.settings)
         plan: StoryPlan | None = None
@@ -672,44 +865,69 @@ class JobWorker:
             raise last_error or ServiceError("PLAN_INVALID", "规划结果无效，未保存该规划。")
 
         with self.session_factory() as db:
+            begin_write(db)
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return False
             book = db.get(Book, job.book_id)
             if book is None:
                 raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
+            if plan_input_digest(book) != current_hash:
+                raise ServiceError(
+                    "PLAN_INPUT_CHANGED",
+                    "规划期间作品设定发生变化，本次规划已作废，请重新启动任务。",
+                )
+            unsafe = bool(book.fanqie_book_id)
+            if not unsafe:
+                pubs = db.scalars(
+                    select(Publication).where(Publication.book_id == book.id)
+                ).all()
+                unsafe = any(
+                    pub.status
+                    in ("queued", "publishing", "published", "needs_attention")
+                    or bool(pub.fanqie_item_id)
+                    or bool(pub.volume_id)
+                    for pub in pubs
+                )
+            if unsafe:
+                raise ServiceError(
+                    "PLAN_STALE_PUBLICATIONS",
+                    "规划期间出现了远端发布记录，新规划未保存，请人工核对后再处理。",
+                    needs_attention=True,
+                )
+            for row in list(book.chapters):
+                db.delete(row)
+            db.flush()
+            db.expire(book, ["chapters"])
             self.workspace.write_plan(book, plan)
-            existing = {item.chapter_number: item for item in book.chapters}
             for item in plan.chapters:
                 title = clean_title(item.title, item.chapterNumber) or item.title
-                row = existing.get(item.chapterNumber)
-                if row is None:
-                    db.add(
-                        Chapter(
-                            book_id=book.id,
-                            chapter_number=item.chapterNumber,
-                            title=title,
-                            file_name=chapter_relative_path(item.chapterNumber, title),
-                            plan_json=item.model_dump(),
-                            status="pending",
-                        )
+                db.add(
+                    Chapter(
+                        book_id=book.id,
+                        chapter_number=item.chapterNumber,
+                        title=title,
+                        file_name=chapter_relative_path(item.chapterNumber, title),
+                        plan_json=item.model_dump(),
+                        status="pending",
                     )
-                elif row.status != "completed":
-                    row.title = title
-                    row.file_name = chapter_relative_path(item.chapterNumber, title)
-                    row.plan_json = item.model_dump()
+                )
             db.flush()
             db.expire(book, ["chapters"])
             chapters = list(book.chapters)
-            self.workspace.write_book_settings(book)
             self.workspace.write_project_plan(book, chapters)
+            book.plan_input_hash = current_hash
+            book.plan_approved = False
+            job.plan_approved = False
+            job.plan_input_hash = None
+            self.workspace.write_book_settings(book)
             book.status = "writing"
             db.add(
                 JobEvent(
                     job_id=job_id,
                     level="info",
                     step="plan",
-                    message=f"全书规划已生成，共 {len(plan.chapters)} 章。",
+                    message=f"全书规划已按当前设定生成，共 {len(plan.chapters)} 章。",
                 )
             )
             if book.pause_after_planning:
@@ -728,6 +946,7 @@ class JobWorker:
                 db.commit()
                 return False
             job.plan_approved = True
+            job.plan_input_hash = current_hash
             book.plan_approved = True
             job.current_stage = "写作正文"
             db.commit()
@@ -738,12 +957,19 @@ class JobWorker:
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return
+            if job.cancel_requested:
+                return
             book = db.get(Book, job.book_id)
             if book is None or book.calendar_json:
                 return
-            if not book.outline_json:
+            if (
+                not book.outline_json
+                or not book.plan_approved
+                or not plan_is_current(book)
+            ):
                 return
             snapshot = book
+            snapshot_hash = plan_input_digest(book)
         approved_at = self._shanghai_now_text()
         try:
             messages = calendar_messages(snapshot, snapshot.outline_json or {}, approved_at, self.settings)
@@ -780,11 +1006,24 @@ class JobWorker:
             return
         payload = parsed.model_dump()
         payload["generated_at"] = utcnow().isoformat()
+        saved = False
         with self.session_factory() as db:
+            job = db.get(Job, job_id)
+            if job is None or job.status != "running" or job.cancel_requested:
+                return
             book = db.get(Book, snapshot.id)
-            if book is not None and not book.calendar_json:
+            if (
+                book is not None
+                and not book.calendar_json
+                and book.plan_approved
+                and plan_is_current(book)
+                and plan_input_digest(book) == snapshot_hash
+            ):
                 book.calendar_json = payload
                 db.commit()
+                saved = True
+        if not saved:
+            return
         try:
             write_json_atomic(self.workspace.root_for(snapshot.id) / "09-更新日历.json", payload)
         except OSError:
@@ -806,6 +1045,8 @@ class JobWorker:
         for chapter in sorted(chapters, key=lambda item: item.chapter_number):
             if chapter.chapter_number >= before_number:
                 break
+            if chapter.chapter_number < 1:
+                continue
             if chapter.status != "completed":
                 continue
             notes = chapter.notes_json or {}
@@ -824,18 +1065,41 @@ class JobWorker:
         return rows[-5:]
 
     async def _process_chapter(self, job_id: int, number: int) -> str | None:
+        cancel_seen = False
         with self.session_factory() as db:
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return "stopped"
-            chapter = self._get_chapter(db, job.book_id, number)
-            if chapter is None:
-                raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章的写作计划。")
-            job.current_chapter = number
-            job.current_stage = "整理写作上下文"
-            db.commit()
-            completed = chapter.status == "completed"
-            has_summary = bool(chapter.notes_json and chapter.notes_json.get("chapter_summary"))
+            if job.cancel_requested:
+                cancel_seen = True
+            else:
+                book = db.get(Book, job.book_id)
+                if book is None:
+                    raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
+                if not book.plan_approved or not plan_is_current(book):
+                    raise ServiceError(
+                        "PLAN_STALE",
+                        "当前规划已失效或未获批准，不能继续写作。",
+                        needs_attention=True,
+                    )
+                if not chapter_in_current_plan(book, number):
+                    raise ServiceError(
+                        "CHAPTER_NOT_IN_CURRENT_PLAN",
+                        f"第 {number} 章不属于当前已批准规划，不能继续处理。",
+                        needs_attention=True,
+                    )
+                chapter = self._get_chapter(db, job.book_id, number)
+                if chapter is None:
+                    raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章的写作计划。")
+                job.current_chapter = number
+                job.current_stage = "整理写作上下文"
+                db.commit()
+                completed = chapter.status == "completed"
+                has_summary = bool(
+                    chapter.notes_json and chapter.notes_json.get("chapter_summary")
+                )
+        if cancel_seen:
+            return self._checkpoint(job_id) or "cancelled"
         if not completed:
             state = await self._write_chapter(job_id, number)
             if state:
@@ -865,11 +1129,18 @@ class JobWorker:
         state = self._checkpoint(job_id)
         if state:
             return state
+        cancel_now = False
         with self.session_factory() as db:
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return "stopped"
-            auto_publish = bool(job.auto_publish)
+            if job.cancel_requested:
+                cancel_now = True
+                auto_publish = False
+            else:
+                auto_publish = bool(job.auto_publish)
+        if cancel_now:
+            return self._checkpoint(job_id) or "cancelled"
         if auto_publish:
             return await self._publish_for_job(job_id, number)
         return None
@@ -882,6 +1153,18 @@ class JobWorker:
             book = db.get(Book, job.book_id)
             if book is None:
                 raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
+            if not book.plan_approved or not plan_is_current(book):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    "当前规划已失效或未获批准，不能撰写正文。",
+                    needs_attention=True,
+                )
+            if not chapter_in_current_plan(book, number):
+                raise ServiceError(
+                    "CHAPTER_NOT_IN_CURRENT_PLAN",
+                    f"第 {number} 章不属于当前已批准规划，不能撰写。",
+                    needs_attention=True,
+                )
             chapter = self._get_chapter(db, book.id, number)
             if chapter is None:
                 raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章的写作计划。")
@@ -1069,6 +1352,16 @@ class JobWorker:
                 chapter = self._get_chapter(db, book_id, number)
                 if book is None or chapter is None:
                     raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+                if (
+                    not book.plan_approved
+                    or not plan_is_current(book)
+                    or not chapter_in_current_plan(book, number)
+                ):
+                    raise ServiceError(
+                        "PLAN_STALE",
+                        "修订期间规划已失效，本次修订未保存。",
+                        needs_attention=True,
+                    )
                 path = self.workspace.write_chapter(book, chapter, markdown)
                 chapter.content_md = markdown
                 chapter.draft_json = revision_model.model_dump(exclude={"change_note"})
@@ -1093,9 +1386,21 @@ class JobWorker:
             book = db.get(Book, job.book_id)
             if book is None:
                 return "stopped"
+            if not book.plan_approved or not plan_is_current(book):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    "保存章节前发现规划已失效，不能把旧设定章节标记为完成。",
+                    needs_attention=True,
+                )
             chapter = self._get_chapter(db, book.id, number)
             if chapter is None:
                 raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+            if not chapter_in_current_plan(book, number):
+                raise ServiceError(
+                    "CHAPTER_NOT_IN_CURRENT_PLAN",
+                    f"第 {number} 章不属于当前已批准规划，不能标记为完成。",
+                    needs_attention=True,
+                )
             chapter.status = "completed"
             chapter.word_count = wc.word_count
             chapter.word_count_pass = True
@@ -1133,6 +1438,16 @@ class JobWorker:
             chapter = self._get_chapter(db, book_id, number)
             if book is None or chapter is None:
                 raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+            if (
+                not book.plan_approved
+                or not plan_is_current(book)
+                or not chapter_in_current_plan(book, number)
+            ):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    "规划已失效，未保存不属于当前规划的章节草稿。",
+                    needs_attention=True,
+                )
             path = self.workspace.write_chapter(book, chapter, markdown)
             chapter.content_md = markdown
             chapter.draft_json = draft_json
@@ -1145,11 +1460,20 @@ class JobWorker:
 
     def _store_word_count(self, book_id: int, number: int, wc: WordCountResult) -> None:
         with self.session_factory() as db:
+            book = db.get(Book, book_id)
+            if (
+                book is None
+                or not book.plan_approved
+                or not plan_is_current(book)
+                or not chapter_in_current_plan(book, number)
+            ):
+                return
             chapter = self._get_chapter(db, book_id, number)
             if chapter is None:
                 return
             chapter.word_count = wc.word_count
-            chapter.word_count_pass = bool(wc.passed)
+            # 只有最终完成事务才能把 word_count_pass 置真，避免“通过字数但未完成”的可见窗口。
+            chapter.word_count_pass = bool(wc.passed and chapter.status == "completed")
             chapter.last_error = (
                 None
                 if wc.passed
@@ -1158,19 +1482,38 @@ class JobWorker:
             db.commit()
 
     async def _summarize_chapter(self, job_id: int, number: int) -> str | None:
+        cancel_seen = False
         with self.session_factory() as db:
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return "stopped"
+            if job.cancel_requested:
+                cancel_seen = True
             book = db.get(Book, job.book_id)
             if book is None:
                 raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
+            if not book.plan_approved or not plan_is_current(book):
+                if not cancel_seen:
+                    raise ServiceError(
+                        "PLAN_STALE",
+                        "当前规划已失效或未获批准，不能继续生成摘要。",
+                        needs_attention=True,
+                    )
+            if not chapter_in_current_plan(book, number):
+                if not cancel_seen:
+                    raise ServiceError(
+                        "CHAPTER_NOT_IN_CURRENT_PLAN",
+                        f"第 {number} 章不属于当前已批准规划，不能生成摘要。",
+                        needs_attention=True,
+                    )
             chapter = self._get_chapter(db, book.id, number)
-            if chapter is None:
+            if chapter is None and not cancel_seen:
                 raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
-            chapter_plan = dict(chapter.plan_json or {})
-            markdown = chapter.content_md or ""
+            chapter_plan = dict(chapter.plan_json or {}) if chapter is not None else {}
+            markdown = chapter.content_md or "" if chapter is not None else ""
             book_snapshot = book
+        if cancel_seen:
+            return self._checkpoint(job_id) or "cancelled"
         self._update_job(job_id, current_chapter=number, current_stage=f"生成第{number}章摘要")
         messages = summary_messages(book_snapshot, chapter_plan, markdown, self.settings)
         summary: ChapterSummary | None = None
@@ -1209,9 +1552,21 @@ class JobWorker:
             book = db.get(Book, job.book_id)
             if book is None:
                 return "stopped"
+            if not book.plan_approved or not plan_is_current(book):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    "保存摘要前发现规划已失效，不能把旧规划结果写入当前章节。",
+                    needs_attention=True,
+                )
             chapter = self._get_chapter(db, book.id, number)
             if chapter is None:
                 raise ServiceError("CHAPTER_NOT_FOUND", f"未找到第 {number} 章。")
+            if not chapter_in_current_plan(book, number):
+                raise ServiceError(
+                    "CHAPTER_NOT_IN_CURRENT_PLAN",
+                    f"第 {number} 章不属于当前已批准规划，不能保存摘要。",
+                    needs_attention=True,
+                )
             chapter.notes_json = dict(row)
             chapter.summary = summary.chapter_summary
             book.status = "writing"
@@ -1235,80 +1590,128 @@ class JobWorker:
         return None
 
     async def _publish_for_job(self, job_id: int, number: int) -> str | None:
+        state = self._checkpoint(job_id)
+        if state:
+            return state
         pub_id: int | None = None
+        cancel_seen = False
         with self.session_factory() as db:
+            begin_write(db)
             job = db.get(Job, job_id)
             if job is None or job.status != "running":
                 return "stopped"
-            book = db.get(Book, job.book_id)
-            if book is None:
-                raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
-            chapter = self._get_chapter(db, book.id, number)
-            if chapter is None or chapter.status != "completed":
-                raise ServiceError("CHAPTER_NOT_READY", f"第{number}章尚未写完，不能发布。")
-            pub = chapter.publication
-            if pub is not None and pub.status == "published":
-                return None
-            if pub is not None and pub.status == "needs_attention":
-                raise ServiceError(
-                    pub.error_code or "PUBLISH_NEEDS_ATTENTION",
-                    f"第{number}章发布结果待核对：{pub.error_message or '无法确认平台是否已接收。'}"
-                    "请先到番茄作家后台核对，再在发布记录中确认重试。",
-                    needs_attention=True,
-                )
-            if pub is None:
-                pub = build_publication(book, chapter, job_id=job_id)
-                db.add(pub)
-                db.flush()
-                db.add(
-                    JobEvent(
-                        job_id=job_id,
-                        chapter_number=number,
-                        level="info",
-                        step="publish",
-                        message=f"第{number}章已加入发布队列。",
-                    )
-                )
-                db.commit()
-                pub_id = pub.id
-            elif pub.status in ("failed", "cancelled"):
-                previous_error = pub.error_message or pub.error_code or "未说明原因"
-                pub.status = "queued"
-                pub.job_id = job_id
-                pub.error_code = None
-                pub.error_message = None
-                pub.finished_at = None
-                pub.queued_at = utcnow()
-                db.add(
-                    JobEvent(
-                        job_id=job_id,
-                        chapter_number=number,
-                        level="warning",
-                        step="publish",
-                        message=f"第{number}章上次发布未成功（{previous_error}），正在重新加入发布队列。",
-                    )
-                )
-                db.commit()
-                pub_id = pub.id
+            if job.cancel_requested:
+                cancel_seen = True
             else:
-                pub_id = pub.id
+                book = db.get(Book, job.book_id)
+                if book is None:
+                    raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
+                if not book.plan_approved or not plan_is_current(book):
+                    raise ServiceError(
+                        "PLAN_STALE",
+                        "当前规划已失效或未获批准，不能发布。",
+                        needs_attention=True,
+                    )
+                chapter = self._get_chapter(db, book.id, number)
+                if chapter is None or chapter.status != "completed":
+                    raise ServiceError("CHAPTER_NOT_READY", f"第{number}章尚未写完，不能发布。")
+                if not chapter_in_current_plan(book, number):
+                    raise ServiceError(
+                        "CHAPTER_NOT_IN_CURRENT_PLAN",
+                        f"第 {number} 章不属于当前已批准规划，不能发布。",
+                        needs_attention=True,
+                    )
+                pub = chapter.publication
+                if pub is not None and pub.status == "published":
+                    return None
+                if pub is not None and pub.status == "needs_attention":
+                    raise ServiceError(
+                        pub.error_code or "PUBLISH_NEEDS_ATTENTION",
+                        f"第{number}章发布结果待核对：{pub.error_message or '无法确认平台是否已接收。'}"
+                        "请先到番茄作家后台核对，再在发布记录中确认重试。",
+                        needs_attention=True,
+                    )
+                if pub is None:
+                    pub = build_publication(book, chapter, job_id=job_id)
+                    db.add(pub)
+                    db.flush()
+                    db.add(
+                        JobEvent(
+                            job_id=job_id,
+                            chapter_number=number,
+                            level="info",
+                            step="publish",
+                            message=f"第{number}章已加入发布队列。",
+                        )
+                    )
+                    db.commit()
+                    pub_id = pub.id
+                elif pub.status in ("failed", "cancelled"):
+                    previous_error = pub.error_message or pub.error_code or "未说明原因"
+                    pub.status = "queued"
+                    pub.job_id = job_id
+                    pub.error_code = None
+                    pub.error_message = None
+                    pub.finished_at = None
+                    pub.queued_at = utcnow()
+                    pub.updated_at = utcnow()
+                    db.add(
+                        JobEvent(
+                            job_id=job_id,
+                            chapter_number=number,
+                            level="warning",
+                            step="publish",
+                            message=f"第{number}章上次发布未成功（{previous_error}），正在重新加入发布队列。",
+                        )
+                    )
+                    db.commit()
+                    pub_id = pub.id
+                else:
+                    pub_id = pub.id
+        if cancel_seen:
+            return self._checkpoint(job_id) or "cancelled"
         if pub_id is None:
             return None
         self.wake_publications()
         self._update_job(
             job_id, current_chapter=number, current_stage=f"等待第{number}章发布结果"
         )
+        deadline = time.monotonic() + max(0.05, float(self.publish_wait_timeout))
         while True:
             with self.session_factory() as db:
                 pub = db.get(Publication, pub_id)
                 if pub is None:
-                    raise ServiceError("PUBLISH_FAILED", f"第{number}章发布记录不存在。")
+                    raise ServiceError(
+                        "PUBLISH_RECORD_MISSING",
+                        f"第{number}章发布记录在等待结果期间消失，无法确认远端状态；"
+                        "请检查发布回执或到番茄作家后台核对。",
+                        needs_attention=True,
+                    )
                 status = pub.status
                 code = pub.error_code
                 message = pub.error_message
                 item_id = pub.fanqie_item_id
             if status not in ("queued", "publishing"):
                 break
+            retry_settle = self._unsettled_settlements.get(pub_id)
+            if retry_settle is not None:
+                self._settle_publication(pub_id, **retry_settle)
+            if time.monotonic() >= deadline:
+                timeout_message = (
+                    "等待发布结果超过安全上限，无法确认番茄是否已接收。"
+                    "请先到番茄作家后台核对章节状态，再确认重试。"
+                )
+                self._settle_publication(
+                    pub_id,
+                    status="needs_attention",
+                    code="PUBLISH_RESULT_TIMEOUT",
+                    message=timeout_message,
+                )
+                raise ServiceError(
+                    "PUBLISH_RESULT_TIMEOUT",
+                    f"第{number}章发布结果等待超时，已转入待人工核对。{timeout_message}",
+                    needs_attention=True,
+                )
             await asyncio.sleep(min(self.poll_interval, 0.1))
         state = self._checkpoint(job_id)
         if state:
@@ -1333,6 +1736,29 @@ class JobWorker:
             f"第{number}章发布失败：{message or '平台未接受本次发布。'}",
         )
 
+    @staticmethod
+    def _assert_complete_chapter_set(book: Book, chapters: list[Chapter]) -> None:
+        if not book.plan_approved or not plan_is_current(book):
+            raise ServiceError(
+                "PLAN_STALE",
+                "成稿校验时发现规划已失效或未获批准，任务不能结案。",
+                needs_attention=True,
+            )
+        expected = list(range(1, int(book.total_chapters) + 1))
+        actual = sorted(chapter.chapter_number for chapter in chapters)
+        if (
+            actual != expected
+            or actual != planned_chapter_numbers(book)
+            or len(set(actual)) != len(actual)
+        ):
+            raise ServiceError(
+                "PLAN_CHAPTER_MISMATCH",
+                f"实际章节集合 {actual} 与当前规划 {expected} 不一致，任务不能结案。",
+                needs_attention=True,
+            )
+        if any(chapter.status != "completed" for chapter in chapters):
+            raise ServiceError("PROJECT_NOT_COMPLETE", "仍有章节未完成，不能执行成稿校验。")
+
     async def _finalize(self, job_id: int) -> None:
         self._update_job(job_id, current_stage="校验全书成稿")
         self._log_event(job_id, "validation", "全部章节已生成，开始执行成稿校验。")
@@ -1345,6 +1771,7 @@ class JobWorker:
                 raise ServiceError("BOOK_NOT_FOUND", "任务对应的作品不存在。")
             book_snapshot = book
             chapters = list(book.chapters)
+            self._assert_complete_chapter_set(book, chapters)
         await self.workspace.final_validate(book_snapshot, chapters)
         state = self._checkpoint(job_id)
         if state:
@@ -1356,6 +1783,8 @@ class JobWorker:
             book = db.get(Book, job.book_id)
             if book is None:
                 return
+            chapters = list(book.chapters)
+            self._assert_complete_chapter_set(book, chapters)
             now = utcnow()
             job.status = "completed"
             job.current_stage = "已完成"
@@ -1387,19 +1816,453 @@ class JobWorker:
             return bool(exc.needs_attention) or exc.code in _UNCERTAIN_CREATE_CODES
         return False
 
-    def _settle_publication(self, pub_id: int, *, status: str, code: str, message: str) -> None:
-        try:
-            with self.session_factory() as db:
-                pub = db.get(Publication, pub_id)
-                if pub is None:
-                    return
-                pub.status = status
-                pub.error_code = (code or "PUBLISH_FAILED")[:80]
-                pub.error_message = (message or "发布失败。")[:2000]
-                pub.finished_at = utcnow()
+    def _record_receipt(
+        self,
+        db: Session,
+        *,
+        publication_id: int,
+        book_id: int | None,
+        chapter_number: int | None,
+        job_id: int | None,
+        stage: str,
+        outcome: str,
+        remote_book_id: str = "",
+        remote_item_id: str = "",
+        volume_id: str = "",
+        volume_name: str = "",
+        detail: str | None = None,
+    ) -> None:
+        db.add(
+            PublicationReceipt(
+                publication_id=publication_id,
+                book_id=book_id,
+                chapter_number=chapter_number,
+                job_id=job_id,
+                stage=stage,
+                outcome=outcome,
+                remote_book_id=(remote_book_id or None),
+                remote_item_id=(remote_item_id or None),
+                volume_id=(volume_id or None),
+                volume_name=(volume_name or None),
+                detail=(detail[:2000] if detail else None),
+            )
+        )
+
+    def _settle_publication(
+        self,
+        pub_id: int,
+        *,
+        status: str,
+        code: str,
+        message: str,
+        remote_book_id: str | None = None,
+        remote_item_id: str | None = None,
+        volume_id: str | None = None,
+        volume_name: str | None = None,
+    ) -> bool:
+        """尽力落盘最终状态；失败时保留参数供等待循环/对账重试，绝不把不确定当安全失败。"""
+        settle_args = {
+            "status": status,
+            "code": code,
+            "message": message,
+            "remote_book_id": remote_book_id,
+            "remote_item_id": remote_item_id,
+            "volume_id": volume_id,
+            "volume_name": volume_name,
+        }
+        for attempt in range(3):
+            try:
+                with self.session_factory() as db:
+                    pub = db.get(Publication, pub_id)
+                    if pub is None:
+                        logger.error(
+                            "发布 %s 记录已不存在，无法写入结算状态 %s（作品=%s，章节=%s）",
+                            pub_id,
+                            status,
+                            remote_book_id or "",
+                            remote_item_id or "",
+                        )
+                        return False
+                    now = utcnow()
+                    pub.status = status
+                    pub.error_code = (code or "PUBLISH_FAILED")[:80]
+                    pub.error_message = (message or "发布失败。")[:2000]
+                    pub.finished_at = now
+                    pub.updated_at = now
+                    book = db.get(Book, pub.book_id)
+                    if remote_book_id:
+                        if book is not None and not book.fanqie_book_id:
+                            book.fanqie_book_id = remote_book_id
+                    if remote_item_id:
+                        pub.fanqie_item_id = remote_item_id
+                    if volume_id:
+                        pub.volume_id = volume_id
+                    if volume_name:
+                        pub.volume_name = volume_name
+                    if status == "needs_attention" or remote_book_id or remote_item_id:
+                        chapter = db.get(Chapter, pub.chapter_id)
+                        self._record_receipt(
+                            db,
+                            publication_id=pub.id,
+                            book_id=pub.book_id,
+                            chapter_number=(
+                                chapter.chapter_number if chapter is not None else None
+                            ),
+                            job_id=pub.job_id,
+                            stage="settle",
+                            outcome=status,
+                            remote_book_id=(
+                                remote_book_id
+                                or (book.fanqie_book_id if book is not None else "")
+                                or ""
+                            ),
+                            remote_item_id=remote_item_id or pub.fanqie_item_id or "",
+                            volume_id=volume_id or pub.volume_id or "",
+                            volume_name=volume_name or pub.volume_name or "",
+                            detail=f"{code}: {message}",
+                        )
+                    db.commit()
+                self._unsettled_settlements.pop(pub_id, None)
+                return True
+            except Exception:
+                logger.exception(
+                    "记录发布 %s 的结算状态 %s 时出错（第 %s 次）", pub_id, status, attempt + 1
+                )
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+        self._unsettled_settlements[pub_id] = settle_args
+        logger.critical(
+            "发布 %s 的结算落盘暂时失败，已保留重试参数（目标状态=%s，作品=%s，章节=%s）",
+            pub_id,
+            status,
+            remote_book_id or "",
+            remote_item_id or "",
+        )
+        return False
+
+    def _record_orphan_receipt(
+        self,
+        *,
+        publication_id: int,
+        book_id: int | None,
+        chapter_number: int | None,
+        job_id: int | None,
+        stage: str,
+        remote_book_id: str,
+        remote_item_id: str = "",
+        volume_id: str = "",
+        volume_name: str = "",
+        detail: str,
+    ) -> bool:
+        """远端已成功但本地发布记录消失时，把远端 ID 落入独立回执表供人工对账。"""
+        for attempt in range(3):
+            try:
+                with self.session_factory() as db:
+                    self._record_receipt(
+                        db,
+                        publication_id=publication_id,
+                        book_id=book_id,
+                        chapter_number=chapter_number,
+                        job_id=job_id,
+                        stage=stage,
+                        outcome="orphaned",
+                        remote_book_id=remote_book_id,
+                        remote_item_id=remote_item_id,
+                        volume_id=volume_id,
+                        volume_name=volume_name,
+                        detail=detail,
+                    )
+                    db.commit()
+                logger.error(
+                    "远端发布成功但本地记录已消失，已写入孤立回执（发布=%s，书=%s，章=%s，作品=%s，章节=%s）：%s",
+                    publication_id,
+                    book_id or "",
+                    chapter_number if chapter_number is not None else "",
+                    remote_book_id,
+                    remote_item_id,
+                    detail,
+                )
+                return True
+            except Exception:
+                logger.exception(
+                    "写入孤立发布回执失败（发布=%s，作品=%s，章节=%s）",
+                    publication_id,
+                    remote_book_id,
+                    remote_item_id,
+                )
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+        logger.critical(
+            "远端资源已成功但本地发布记录和回执均未能保存：发布=%s 作品=%s 章节=%s（%s）",
+            publication_id,
+            remote_book_id,
+            remote_item_id or "未返回",
+            detail,
+        )
+        return False
+
+    def _persist_remote_book(
+        self, pub_id: int, remote_book_id: str, snap: dict[str, Any]
+    ) -> bool:
+        with self.session_factory() as db:
+            pub = db.get(Publication, pub_id)
+            book = db.get(Book, snap["book_id"])
+            if book is not None:
+                book.fanqie_book_id = remote_book_id
+            if pub is None or book is None:
+                detail = (
+                    f"create_book 已成功但本地记录不存在（发布={pub_id}，作品={snap['book_id']}）"
+                )
+                self._record_receipt(
+                    db,
+                    publication_id=pub_id,
+                    book_id=snap["book_id"],
+                    chapter_number=snap.get("chapter_number"),
+                    job_id=snap.get("job_id"),
+                    stage="create_book",
+                    outcome="orphaned",
+                    remote_book_id=remote_book_id,
+                    detail=detail,
+                )
                 db.commit()
-        except Exception:
-            logger.exception("记录发布 %s 的失败状态时出错", pub_id)
+                logger.error(
+                    "番茄作品已创建但本地作品/发布记录已消失：发布=%s 作品=%s 远端作品=%s",
+                    pub_id,
+                    snap["book_id"],
+                    remote_book_id,
+                )
+                return False
+            self._record_receipt(
+                db,
+                publication_id=pub_id,
+                book_id=snap["book_id"],
+                chapter_number=snap.get("chapter_number"),
+                job_id=snap.get("job_id"),
+                stage="create_book",
+                outcome="succeeded",
+                remote_book_id=remote_book_id,
+                detail="番茄作品创建成功并已保存作品 ID。",
+            )
+            db.commit()
+        return True
+
+    def _persist_remote_article(
+        self,
+        pub_id: int,
+        remote_book_id: str,
+        item_id: str,
+        volume_id: str,
+        volume_name: str,
+        snap: dict[str, Any],
+    ) -> bool:
+        with self.session_factory() as db:
+            pub = db.get(Publication, pub_id)
+            book = db.get(Book, snap["book_id"])
+            if book is not None and not book.fanqie_book_id:
+                book.fanqie_book_id = remote_book_id
+            if pub is None or book is None:
+                detail = (
+                    f"create_article 已成功但本地记录不存在（发布={pub_id}，作品={snap['book_id']}，"
+                    f"章节={item_id}）"
+                )
+                self._record_receipt(
+                    db,
+                    publication_id=pub_id,
+                    book_id=snap["book_id"],
+                    chapter_number=snap.get("chapter_number"),
+                    job_id=snap.get("job_id"),
+                    stage="create_article",
+                    outcome="orphaned",
+                    remote_book_id=remote_book_id,
+                    remote_item_id=item_id,
+                    volume_id=volume_id,
+                    volume_name=volume_name,
+                    detail=detail,
+                )
+                db.commit()
+                logger.error(
+                    "番茄章节草稿已创建但本地作品/发布记录已消失：发布=%s 作品=%s 章节=%s 远端作品=%s",
+                    pub_id,
+                    snap["book_id"],
+                    item_id,
+                    remote_book_id,
+                )
+                return False
+            pub.fanqie_item_id = item_id
+            pub.volume_id = volume_id or None
+            pub.volume_name = volume_name or None
+            self._record_receipt(
+                db,
+                publication_id=pub_id,
+                book_id=snap["book_id"],
+                chapter_number=snap.get("chapter_number"),
+                job_id=snap.get("job_id"),
+                stage="create_article",
+                outcome="succeeded",
+                remote_book_id=remote_book_id,
+                remote_item_id=item_id,
+                volume_id=volume_id,
+                volume_name=volume_name,
+                detail="番茄章节草稿创建成功并已保存章节 ID。",
+            )
+            db.commit()
+        return True
+
+    def _persist_published(
+        self,
+        pub_id: int,
+        remote_book_id: str,
+        item_id: str,
+        volume_id: str,
+        volume_name: str,
+        snap: dict[str, Any],
+    ) -> bool:
+        with self.session_factory() as db:
+            pub = db.get(Publication, pub_id)
+            book = db.get(Book, snap["book_id"])
+            if book is not None and not book.fanqie_book_id:
+                book.fanqie_book_id = remote_book_id
+            if pub is None:
+                detail = (
+                    f"publish_article 已成功但本地发布记录不存在（发布={pub_id}，作品={snap['book_id']}，"
+                    f"章节={item_id}）"
+                )
+                self._record_receipt(
+                    db,
+                    publication_id=pub_id,
+                    book_id=snap["book_id"],
+                    chapter_number=snap.get("chapter_number"),
+                    job_id=snap.get("job_id"),
+                    stage="publish",
+                    outcome="orphaned",
+                    remote_book_id=remote_book_id,
+                    remote_item_id=item_id,
+                    volume_id=volume_id,
+                    volume_name=volume_name,
+                    detail=detail,
+                )
+                db.commit()
+                logger.error(
+                    "番茄章节已提交发布但本地发布记录已消失：发布=%s 第%s章 远端作品=%s 远端章节=%s",
+                    pub_id,
+                    snap.get("chapter_number"),
+                    remote_book_id,
+                    item_id,
+                )
+                return False
+            now = utcnow()
+            pub.status = "published"
+            pub.fanqie_item_id = item_id
+            pub.volume_id = volume_id or pub.volume_id
+            pub.volume_name = volume_name or pub.volume_name
+            pub.error_code = None
+            pub.error_message = None
+            pub.finished_at = now
+            pub.updated_at = now
+            self._record_receipt(
+                db,
+                publication_id=pub_id,
+                book_id=snap["book_id"],
+                chapter_number=snap.get("chapter_number"),
+                job_id=snap.get("job_id"),
+                stage="publish",
+                outcome="published",
+                remote_book_id=remote_book_id,
+                remote_item_id=item_id,
+                volume_id=volume_id,
+                volume_name=volume_name,
+                detail="publish_article 已成功，本地发布记录已提交。",
+            )
+            db.commit()
+        return True
+
+    def _publish_gate(
+        self,
+        pub_id: int,
+        *,
+        book_id: int,
+        chapter_id: int,
+        chapter_number: int,
+        attempts: int,
+        expected_book_id: str = "",
+        expected_item_id: str = "",
+    ) -> bool:
+        """每次远端副作用前在数据库当前状态上重新确认主体、规划、任务与尝试号。"""
+        invalid_code: str | None = None
+        invalid_message = ""
+        with self.session_factory() as db:
+            pub = db.get(Publication, pub_id)
+            if pub is None:
+                logger.warning("发布 %s 在远端操作前已被删除，停止。", pub_id)
+                return False
+            if (
+                pub.status != "publishing"
+                or int(pub.attempts or 0) != attempts
+                or pub.book_id != book_id
+                or pub.chapter_id != chapter_id
+            ):
+                logger.warning(
+                    "发布 %s 在远端操作前状态/尝试号已变化（状态=%s，尝试=%s），停止。",
+                    pub_id,
+                    pub.status,
+                    pub.attempts,
+                )
+                return False
+            book = db.get(Book, book_id)
+            chapter = db.get(Chapter, chapter_id)
+            job = db.get(Job, pub.job_id) if pub.job_id is not None else None
+            if (
+                book is None
+                or chapter is None
+                or chapter.book_id != book_id
+                or chapter.chapter_number != chapter_number
+                or chapter.status != "completed"
+            ):
+                invalid_code = "PUBLICATION_INVALIDATED"
+                invalid_message = (
+                    "发布前复核失败：作品、章节已不存在或章节状态已变化，本次远端操作未执行。"
+                )
+            elif (
+                not book.plan_approved
+                or not plan_is_current(book)
+                or not chapter_in_current_plan(book, chapter_number)
+            ):
+                invalid_code = "PUBLICATION_INVALIDATED"
+                invalid_message = (
+                    "发布前复核失败：章节不属于当前有效的已批准规划，本次远端操作未执行。"
+                )
+            elif expected_book_id and (book.fanqie_book_id or "") != expected_book_id:
+                invalid_code = "PUBLICATION_INVALIDATED"
+                invalid_message = (
+                    "发布前复核失败：远端作品绑定已变化，本次远端操作未执行，请人工核对。"
+                )
+            elif expected_item_id and (pub.fanqie_item_id or "") != expected_item_id:
+                invalid_code = "PUBLICATION_INVALIDATED"
+                invalid_message = (
+                    "发布前复核失败：远端章节绑定已变化，本次远端操作未执行，请人工核对。"
+                )
+            elif pub.job_id is not None and (
+                job is None or job.cancel_requested or job.status == "cancelled"
+            ):
+                invalid_code = "JOB_CANCELLED"
+                invalid_message = (
+                    "任务已请求取消，尚未开始下一步远端操作，本次发布已取消。"
+                )
+            elif pub.job_id is not None and job is not None and job.status != "running":
+                invalid_code = "JOB_STOPPED"
+                invalid_message = (
+                    "所属任务已不在运行状态，尚未开始下一步远端操作，本次发布已停止。"
+                )
+        if invalid_code is not None:
+            logger.warning("发布 %s 前置复核未通过：%s", pub_id, invalid_code)
+            self._settle_publication(
+                pub_id,
+                status="cancelled",
+                code=invalid_code,
+                message=invalid_message,
+            )
+            return False
+        return True
 
     def _publish_event(self, job_id: int | None, number: int, level: str, message: str) -> None:
         if job_id is None:
@@ -1425,14 +2288,16 @@ class JobWorker:
     async def _publish_one(self, pub_id: int) -> None:
         with self.session_factory() as db:
             pub = db.get(Publication, pub_id)
-            if pub is None:
+            if pub is None or pub.status != "publishing":
                 return
             book = db.get(Book, pub.book_id)
             chapter = db.get(Chapter, pub.chapter_id)
             if book is None or chapter is None:
+                logger.error("发布 %s 缺少作品或章节，无法取得远端调用快照。", pub_id)
                 return
             snap = {
                 "book_id": book.id,
+                "chapter_id": chapter.id,
                 "chapter_number": chapter.chapter_number,
                 "book_title": book.title,
                 "audience": book.audience,
@@ -1449,10 +2314,22 @@ class JobWorker:
                 "volume_id": pub.volume_id or "",
                 "volume_name": pub.volume_name or "",
                 "job_id": pub.job_id,
+                "attempts": int(pub.attempts or 0),
             }
         job_id: int | None = snap["job_id"]
         number: int = snap["chapter_number"]
+        gate_base = {
+            "book_id": snap["book_id"],
+            "chapter_id": snap["chapter_id"],
+            "chapter_number": number,
+            "attempts": snap["attempts"],
+        }
         stage = "preflight"
+        side_effect_attempted = False
+        remote_book_id = ""
+        item_id = ""
+        volume_id = ""
+        volume_name = ""
         try:
             with self.session_factory() as db:
                 credentials = self.fanqie_account.load(db)
@@ -1473,12 +2350,15 @@ class JobWorker:
             volume_id = str(snap["volume_id"] or "")
             volume_name = str(snap["volume_name"] or "")
             if not remote_book_id:
+                if not self._publish_gate(pub_id, **gate_base):
+                    return
                 stage = "create_book"
                 label_ids = [
                     str(item.get("id"))
                     for item in snap["labels"]
                     if isinstance(item, dict) and item.get("id") is not None
                 ]
+                side_effect_attempted = True
                 created_book = await fanqie.create_book(
                     book_name=book_title_for_platform(snap["book_title"]),
                     gender="1" if snap["audience"] == "male" else "0",
@@ -1496,11 +2376,8 @@ class JobWorker:
                         "番茄没有返回作品 ID，无法确认是否已创建作品，请到作家后台核对。",
                         needs_attention=True,
                     )
-                with self.session_factory() as db:
-                    book = db.get(Book, snap["book_id"])
-                    if book is not None:
-                        book.fanqie_book_id = remote_book_id
-                        db.commit()
+                if not self._persist_remote_book(pub_id, remote_book_id, snap):
+                    return
                 self._publish_event(
                     job_id,
                     number,
@@ -1508,7 +2385,12 @@ class JobWorker:
                     f"已在番茄创建作品《{snap['book_title']}》，作品 ID：{remote_book_id}。",
                 )
             if not item_id:
+                if not self._publish_gate(
+                    pub_id, **gate_base, expected_book_id=remote_book_id
+                ):
+                    return
                 stage = "create_article"
+                side_effect_attempted = True
                 created_article = await fanqie.create_article(remote_book_id)
                 created_article = created_article or {}
                 item_id = str(created_article.get("item_id") or "")
@@ -1520,20 +2402,30 @@ class JobWorker:
                         "番茄没有返回章节 ID，无法确认是否已创建章节，请到作家后台核对草稿。",
                         needs_attention=True,
                     )
-                with self.session_factory() as db:
-                    pub = db.get(Publication, pub_id)
-                    if pub is not None:
-                        pub.fanqie_item_id = item_id
-                        pub.volume_id = volume_id or None
-                        pub.volume_name = volume_name or None
-                        db.commit()
+                if not self._persist_remote_article(
+                    pub_id,
+                    remote_book_id,
+                    item_id,
+                    volume_id,
+                    volume_name,
+                    snap,
+                ):
+                    return
                 self._publish_event(
                     job_id,
                     number,
                     "info",
                     f"第{number}章已在番茄创建章节草稿（章节 ID：{item_id}），准备提交发布。",
                 )
+            if not self._publish_gate(
+                pub_id,
+                **gate_base,
+                expected_book_id=remote_book_id,
+                expected_item_id=item_id,
+            ):
+                return
             stage = "publish"
+            side_effect_attempted = True
             returned_id = await fanqie.publish_article(
                 book_id=remote_book_id,
                 item_id=item_id,
@@ -1544,41 +2436,73 @@ class JobWorker:
             )
             if returned_id:
                 item_id = str(returned_id)
+            if not self._persist_published(
+                pub_id,
+                remote_book_id,
+                item_id,
+                volume_id,
+                volume_name,
+                snap,
+            ):
+                return
         except ServiceError as exc:
             logger.warning("发布 %s 失败：%s %s", pub_id, exc.code, exc.message)
+            uncertain = self._is_uncertain(exc, stage)
+            remote_context = []
+            if remote_book_id:
+                remote_context.append(f"远端作品 ID：{remote_book_id}")
+            if item_id:
+                remote_context.append(f"远端章节 ID：{item_id}")
+            message = exc.message
+            if uncertain and remote_context:
+                message = f"{message}（{'；'.join(remote_context)}）"
             self._settle_publication(
                 pub_id,
-                status="needs_attention" if self._is_uncertain(exc, stage) else "failed",
+                status="needs_attention" if uncertain else "failed",
                 code=exc.code,
-                message=exc.message,
+                message=message,
+                remote_book_id=remote_book_id or None,
+                remote_item_id=item_id or None,
+                volume_id=volume_id or None,
+                volume_name=volume_name or None,
             )
             return
         except Exception as exc:
             logger.exception("发布 %s 发生未预期异常（阶段 %s）", pub_id, stage)
-            if stage == "publish":
+            if side_effect_attempted or remote_book_id or item_id:
+                remote_context = []
+                if remote_book_id:
+                    remote_context.append(f"远端作品 ID：{remote_book_id}")
+                if item_id:
+                    remote_context.append(f"远端章节 ID：{item_id}")
+                context_text = f"（{'；'.join(remote_context)}）" if remote_context else ""
+                code = (
+                    "PUBLISH_PERSIST_FAILED"
+                    if remote_book_id or item_id
+                    else "PUBLISH_ERROR"
+                )
                 self._settle_publication(
                     pub_id,
                     status="needs_attention",
-                    code="PUBLISH_ERROR",
-                    message="提交发布时发生未预期错误，无法确认番茄是否已接收，请先到作家后台核对。",
+                    code=code,
+                    message=(
+                        f"发布阶段发生未预期错误（{exc.__class__.__name__}），"
+                        f"无法确认远端结果，请先到番茄作家后台核对是否已创建/发布{context_text}，"
+                        "确认后再手动重试。"
+                    ),
+                    remote_book_id=remote_book_id or None,
+                    remote_item_id=item_id or None,
+                    volume_id=volume_id or None,
+                    volume_name=volume_name or None,
                 )
             else:
                 self._settle_publication(
                     pub_id,
                     status="failed",
                     code="PUBLISH_ERROR",
-                    message=f"发布前置步骤发生未预期错误（{exc.__class__.__name__}），本章未发布，可重试。",
+                    message=(
+                        f"发布前置步骤发生未预期错误（{exc.__class__.__name__}），"
+                        "尚未调用远端发布接口，本章未发布，可重试。"
+                    ),
                 )
             return
-        with self.session_factory() as db:
-            pub = db.get(Publication, pub_id)
-            if pub is None:
-                return
-            pub.status = "published"
-            pub.fanqie_item_id = item_id
-            pub.volume_id = volume_id or pub.volume_id
-            pub.volume_name = volume_name or pub.volume_name
-            pub.error_code = None
-            pub.error_message = None
-            pub.finished_at = utcnow()
-            db.commit()

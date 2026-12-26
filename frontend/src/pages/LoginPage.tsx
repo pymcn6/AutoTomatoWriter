@@ -1,17 +1,21 @@
 import { useRef, useState, type FormEvent } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, Eye, EyeSlash, LockKey, PenNib, ShieldCheck } from "@phosphor-icons/react";
-import { getErrorMessage } from "../api";
+import { getErrorMessage, isUnknownOutcome } from "../api";
 import { useAuth } from "../AuthContext";
 import { Alert, Button, Field, LoadingBlock, useToast } from "../ui";
+import { countCharacters, resolveSafeRedirect } from "../utils";
 
 export default function LoginPage() {
   const { phase, authenticated, mustChangeCode, sessionExpired, error: authError, login, refresh } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
+  const redirectTarget = resolveSafeRedirect((location.state as { from?: unknown } | null)?.from, "/");
   const [code, setCode] = useState("");
   const [showCode, setShowCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorUnknown, setErrorUnknown] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -41,7 +45,13 @@ export default function LoginPage() {
   }
 
   if (authenticated) {
-    return <Navigate to={mustChangeCode ? "/change-code" : "/"} replace />;
+    return (
+      <Navigate
+        to={mustChangeCode ? "/change-code" : redirectTarget}
+        replace
+        state={mustChangeCode ? location.state ?? { from: redirectTarget } : undefined}
+      />
+    );
   }
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -50,22 +60,34 @@ export default function LoginPage() {
     const normalized = code.trim();
     if (!normalized) {
       setError("请输入授权码。");
+      setErrorUnknown(false);
+      inputRef.current?.focus();
+      return;
+    }
+    if (countCharacters(normalized) > 256) {
+      setError("授权码不能超过 256 个字符。");
+      setErrorUnknown(false);
       inputRef.current?.focus();
       return;
     }
     setSubmitting(true);
     setError(null);
+    setErrorUnknown(false);
     try {
       const result = await login(normalized);
       if (result.must_change_code) {
         toast.info("首次登录，请先修改初始授权码。");
-        navigate("/change-code", { replace: true });
+        navigate("/change-code", {
+          replace: true,
+          state: location.state ?? { from: redirectTarget },
+        });
       } else {
         toast.success("已登录。");
-        navigate("/", { replace: true });
+        navigate(redirectTarget, { replace: true });
       }
     } catch (err) {
       setError(getErrorMessage(err, "登录失败，请稍后重试。"));
+      setErrorUnknown(isUnknownOutcome(err));
       inputRef.current?.focus();
     } finally {
       setSubmitting(false);
@@ -125,8 +147,11 @@ export default function LoginPage() {
 
             <form className="form-stack" onSubmit={handleSubmit} noValidate>
               {error ? (
-                <Alert tone="danger" title="未能登录">
-                  {error}
+                <Alert tone="danger" title={errorUnknown ? "登录结果未确认" : "未能登录"}>
+                  <p>{error}</p>
+                  {errorUnknown ? (
+                    <p className="alert-note">请先刷新页面或重新打开本站核对登录状态，再决定是否重试。</p>
+                  ) : null}
                 </Alert>
               ) : null}
 
@@ -156,6 +181,7 @@ export default function LoginPage() {
                     onChange={(event) => {
                       setCode(event.target.value);
                       setError(null);
+                      setErrorUnknown(false);
                     }}
                     aria-invalid={Boolean(error) || undefined}
                     aria-describedby={error ? "login-code-error" : "login-code-hint"}

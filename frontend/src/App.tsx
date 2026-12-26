@@ -56,11 +56,23 @@ function RequireAuth({
   }
 
   if (!authenticated) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: `${location.pathname}${location.search}${location.hash}` }}
+      />
+    );
   }
 
   if (mustChangeCode && !allowMustChangeCode) {
-    return <Navigate to="/change-code" replace />;
+    return (
+      <Navigate
+        to="/change-code"
+        replace
+        state={{ from: `${location.pathname}${location.search}${location.hash}` }}
+      />
+    );
   }
 
   return <>{children}</>;

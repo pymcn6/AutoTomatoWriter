@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowClockwise, ArrowUpRight, Key, Trash } from "@phosphor-icons/react";
 import {
   ApiError,
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type FanqieCheckStatus,
   type FanqieStatus,
 } from "../api";
@@ -21,7 +22,7 @@ import {
   SectionTitle,
   useToast,
 } from "../ui";
-import { fanqieCheckMeta, formatDateTime } from "../utils";
+import { countCharacters, fanqieCheckMeta, formatDateTime } from "../utils";
 
 interface ProbeRecord {
   key: string;
@@ -55,21 +56,26 @@ export default function FanqiePage() {
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveUnknown, setSaveUnknown] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeUnknown, setProbeUnknown] = useState(false);
   const [probeHistory, setProbeHistory] = useState<ProbeRecord[]>([]);
 
   const [clearOpen, setClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
+  const [clearUnknown, setClearUnknown] = useState(false);
+  const requestSeqRef = useRef(0);
 
   const loadStatus = useCallback(
     async ({ signal, silent = false }: { signal?: AbortSignal; silent?: boolean } = {}) => {
+      const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const data = await api.getFanqieStatus(signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         setStatus(data);
         setError(null);
         setProbeHistory((previous) => {
@@ -78,10 +84,10 @@ export default function FanqiePage() {
           return latest ? [latest] : [];
         });
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
         setError(getErrorMessage(err, "未能读取番茄账号状态，请稍后重试。"));
       } finally {
-        if (!signal?.aborted && !silent) setLoading(false);
+        if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
       }
     },
     [],
@@ -90,7 +96,11 @@ export default function FanqiePage() {
   useEffect(() => {
     const controller = new AbortController();
     void loadStatus({ signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 卸载/重载后，旧请求（含写后对账中的读取）不得覆盖新状态。
+      requestSeqRef.current += 1;
+    };
   }, [loadStatus, reloadKey]);
 
   const cookieError = submitted && !cookie.trim() ? "请粘贴完整的 Cookie。" : undefined;
@@ -104,12 +114,25 @@ export default function FanqiePage() {
     if (anyBusy) return;
     setSubmitted(true);
     setSaveError(null);
+    setSaveUnknown(false);
     const cookieValue = cookie.trim();
     const csrfValue = csrfToken.trim();
     if (!cookieValue) {
       window.requestAnimationFrame(() => document.getElementById("fanqie-cookie")?.focus());
       return;
     }
+    // 与后端 FanqieCredentialsIn 的 str_strip_whitespace + max_length 对齐（Unicode 码点数）。
+    if (countCharacters(cookieValue) > 20000) {
+      setSaveError("Cookie 不能超过 20000 个字符，请确认复制的是完整的请求标头 Cookie 值。");
+      window.requestAnimationFrame(() => document.getElementById("fanqie-cookie")?.focus());
+      return;
+    }
+    if (csrfValue && countCharacters(csrfValue) > 4000) {
+      setSaveError("写令牌（csrf_token）不能超过 4000 个字符，请确认只复制了标头的值。");
+      window.requestAnimationFrame(() => document.getElementById("fanqie-csrf")?.focus());
+      return;
+    }
+    requestSeqRef.current += 1;
     setSaving(true);
     try {
       const updated = await api.saveFanqieCredentials(
@@ -120,16 +143,22 @@ export default function FanqiePage() {
       setCsrfToken("");
       setSubmitted(false);
       setSaveError(null);
+      setSaveUnknown(false);
       setProbeError(null);
+      setProbeUnknown(false);
       setAdvancedOpen(false);
       const record = recordFromStatus(updated, `login-${Date.now()}`);
       setProbeHistory(record ? [record] : []);
       toast.success("Cookie 已验证并加密保存。");
+      await loadStatus({ silent: true });
     } catch (err) {
       const message = getErrorMessage(err, "保存 Cookie 失败，请检查内容后重试。");
       setSaveError(message);
+      setSaveUnknown(isUnknownOutcome(err));
       if (err instanceof ApiError && err.code === "FANQIE_CSRF_FAILED") setAdvancedOpen(true);
       toast.error(message);
+      // 保存结果不确定时立即 GET 对账，让页面展示服务端当前真实凭据/探测状态。
+      if (isUnknownOutcome(err)) await loadStatus({ silent: true });
     } finally {
       setSaving(false);
     }
@@ -139,6 +168,8 @@ export default function FanqiePage() {
     if (anyBusy || !configured) return;
     setProbing(true);
     setProbeError(null);
+    setProbeUnknown(false);
+    requestSeqRef.current += 1;
     try {
       const updated = await api.probeFanqie();
       setStatus(updated);
@@ -150,18 +181,14 @@ export default function FanqiePage() {
       } else {
         toast.error(updated.last_check_message || "探测未通过，请查看最近探测结果。");
       }
+      await loadStatus({ silent: true });
     } catch (err) {
       const message = getErrorMessage(err, "探测请求失败，请稍后重试。");
       setProbeError(message);
+      setProbeUnknown(isUnknownOutcome(err));
       toast.error(message);
-      try {
-        const refreshed = await api.getFanqieStatus();
-        setStatus(refreshed);
-        const record = recordFromStatus(refreshed, `probe-refresh-${Date.now()}`);
-        if (record) setProbeHistory((previous) => [record, ...previous].slice(0, 5));
-      } catch {
-        // 保留原状态；页面下方的错误提示已说明探测请求失败。
-      }
+      // 对账读取同样走代次校验；失败时 loadStatus 会保留原状态并显示读取错误。
+      await loadStatus({ silent: true });
     } finally {
       setProbing(false);
     }
@@ -169,6 +196,7 @@ export default function FanqiePage() {
 
   const openClear = () => {
     setClearError(null);
+    setClearUnknown(false);
     setClearOpen(true);
   };
 
@@ -176,12 +204,15 @@ export default function FanqiePage() {
     if (clearing) return;
     setClearOpen(false);
     setClearError(null);
+    setClearUnknown(false);
   };
 
   const handleClear = async () => {
     if (clearing) return;
     setClearing(true);
     setClearError(null);
+    setClearUnknown(false);
+    requestSeqRef.current += 1;
     try {
       const updated = await api.clearFanqieCredentials();
       setStatus(updated);
@@ -190,14 +221,19 @@ export default function FanqiePage() {
       setAdvancedOpen(false);
       setSubmitted(false);
       setSaveError(null);
+      setSaveUnknown(false);
       setProbeError(null);
+      setProbeUnknown(false);
       setProbeHistory([]);
       setClearOpen(false);
       toast.success("已清除服务端保存的番茄凭据。");
+      await loadStatus({ silent: true });
     } catch (err) {
       const message = getErrorMessage(err, "清除凭据失败，请稍后重试。");
       setClearError(message);
+      setClearUnknown(isUnknownOutcome(err));
       toast.error(message);
+      await loadStatus({ silent: true });
     } finally {
       setClearing(false);
     }
@@ -209,6 +245,7 @@ export default function FanqiePage() {
     setAdvancedOpen(false);
     setSubmitted(false);
     setSaveError(null);
+    setSaveUnknown(false);
   };
 
   const cookieDescribedBy = cookieError ? "fanqie-cookie-error" : "fanqie-cookie-hint";
@@ -311,8 +348,13 @@ export default function FanqiePage() {
               </div>
 
               {probeError ? (
-                <Alert tone="danger" title="探测请求失败">
+                <Alert tone="danger" title={probeUnknown ? "探测结果未确认" : "探测请求失败"}>
                   <p>{probeError}</p>
+                  <p className="alert-note">
+                    {probeUnknown
+                      ? "请以刷新后的登录状态与最近探测记录为准，再决定是否重新探测。"
+                      : "本次探测没有返回可用结论；已保存的凭据以刷新后的状态为准。"}
+                  </p>
                 </Alert>
               ) : null}
 
@@ -375,13 +417,19 @@ export default function FanqiePage() {
 
               <form className="form-stack" onSubmit={handleSave} noValidate autoComplete="off">
                 {saveError ? (
-                  <Alert tone="danger" title="Cookie 未保存">
+                  <Alert tone="danger" title={saveUnknown ? "Cookie 保存结果未确认" : "Cookie 未保存"}>
                     <p>{saveError}</p>
-                    {configured ? <p className="alert-note">服务端原有的已保存凭据保持不变。</p> : null}
+                    {saveUnknown ? (
+                      <p className="alert-note">
+                        请先刷新页面核对服务端当前保存的凭据与探测状态，再决定是否重新提交；结果未确认前不要重复提交。
+                      </p>
+                    ) : configured ? (
+                      <p className="alert-note">可刷新页面查看服务端当前保存的凭据与探测状态。</p>
+                    ) : null}
                   </Alert>
                 ) : null}
 
-                {configured && hasUnsavedSecret ? (
+                {configured && hasUnsavedSecret && !saveUnknown ? (
                   <Alert tone="warning" title="输入框中有尚未验证的 Cookie">
                     <p>当前仍在使用服务端已保存的旧凭据。只有新 Cookie 验证成功并保存后才会替换它。</p>
                   </Alert>
@@ -408,6 +456,7 @@ export default function FanqiePage() {
                     onChange={(event) => {
                       setCookie(event.target.value);
                       setSaveError(null);
+                      setSaveUnknown(false);
                     }}
                     placeholder={
                       configured
@@ -453,6 +502,7 @@ export default function FanqiePage() {
                         onChange={(event) => {
                           setCsrfToken(event.target.value);
                           setSaveError(null);
+                          setSaveUnknown(false);
                         }}
                         placeholder="通常留空；仅自动申请写令牌失败时粘贴"
                         autoComplete="off"
@@ -624,8 +674,11 @@ export default function FanqiePage() {
             </p>
           ) : null}
           {clearError ? (
-            <Alert tone="danger" title="未能清除凭据">
+            <Alert tone="danger" title={clearUnknown ? "清除结果未确认" : "未能清除凭据"}>
               <p>{clearError}</p>
+              {clearUnknown ? (
+                <p className="alert-note">请刷新页面核对当前是否仍保存着番茄凭据，再决定是否重试；不要重复提交清除操作。</p>
+              ) : null}
             </Alert>
           ) : null}
         </div>

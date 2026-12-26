@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.fanqie import (
+    chapter_markdown_to_plain_text,
+    draft_plain_text,
+    plain_text_to_html,
+)
+from app.services.novel import ChapterNotes, DraftPayload, render_chapter
+from app.worker import build_publication
+
+
+def _nonblank_lines(text: str) -> list[str]:
+    return [line.rstrip() for line in text.splitlines() if line.strip()]
+
+
+def _paragraphs(*texts: str) -> str:
+    return "".join(f"<p>{text}</p>" for text in texts)
+
+
+def test_template_chapter_snapshot_keeps_subheadings_lists_topics_and_ending_hook():
+    draft = DraftPayload(
+        opening=(
+            "暴雨封城，<b>钟楼</b>下多了一封没有署名的信。\n"
+            "## 引子里的二级标题\n"
+            "#悬疑# #雨夜#"
+        ),
+        body="\n".join(
+            [
+                "第一段：她把信拆开，纸页上只有一句话。",
+                "",
+                "## 第一节 雨幕",
+                "",
+                "### 一、钟声",
+                "",
+                "钟楼里传来<回声> & “第十二下”。",
+                "",
+                "- 第一条线索：铜钥匙",
+                "- 第二条线索：旧车票",
+                "1. 第一个嫌疑人",
+                "2. 第二个嫌疑人",
+                "",
+                "#悬疑# #都市奇谈#",
+                "",
+                "---",
+                "",
+                "***",
+                "",
+                "___",
+                "",
+                "- - -",
+                "",
+                "* * *",
+                "",
+                "_ _ _",
+                "",
+                "第二段正文：她沿着湿漉漉的台阶往上走，没有回头。",
+            ]
+        ),
+        ending_hook="钟声停下时，她听见身后有人叫出了她从未告诉过任何人的名字。",
+        notes=ChapterNotes(
+            next_preview="下章预告：不要把这句话发布出去。",
+            foreshadowing="伏笔：不要把这条备注发布出去。",
+            new_terms="新名词：不要把这个登记发布出去。",
+        ),
+    )
+    markdown = render_chapter(draft, 3, "雨夜来信")
+    # 防止模板更名后回归测试悄悄失效。
+    assert all(name in markdown for name in ("## 本章概要", "## 章首引子", "## 正文", "## 章节备注"))
+
+    plain = chapter_markdown_to_plain_text(markdown)
+    assert _nonblank_lines(plain) == [
+        "> 暴雨封城，<b>钟楼</b>下多了一封没有署名的信。",
+        "> ## 引子里的二级标题",
+        "> #悬疑# #雨夜#",
+        "第一段：她把信拆开，纸页上只有一句话。",
+        "## 第一节 雨幕",
+        "### 一、钟声",
+        "钟楼里传来<回声> & “第十二下”。",
+        "- 第一条线索：铜钥匙",
+        "- 第二条线索：旧车票",
+        "1. 第一个嫌疑人",
+        "2. 第二个嫌疑人",
+        "#悬疑# #都市奇谈#",
+        "第二段正文：她沿着湿漉漉的台阶往上走，没有回头。",
+        "钟声停下时，她听见身后有人叫出了她从未告诉过任何人的名字。",
+    ]
+    assert plain.rstrip().endswith(draft.ending_hook)
+    assert "不要把" not in plain and "本章悬念" not in plain and "本章概要" not in plain
+
+    rendered = plain_text_to_html(plain)
+    assert rendered == _paragraphs(
+        "暴雨封城，&lt;b&gt;钟楼&lt;/b&gt;下多了一封没有署名的信。",
+        "引子里的二级标题",
+        "#悬疑# #雨夜#",
+        "第一段：她把信拆开，纸页上只有一句话。",
+        "第一节 雨幕",
+        "一、钟声",
+        "钟楼里传来&lt;回声&gt; &amp; “第十二下”。",
+        "第一条线索：铜钥匙",
+        "第二条线索：旧车票",
+        "第一个嫌疑人",
+        "第二个嫌疑人",
+        "#悬疑# #都市奇谈#",
+        "第二段正文：她沿着湿漉漉的台阶往上走，没有回头。",
+        draft.ending_hook,
+    )
+    assert rendered.endswith(f"<p>{draft.ending_hook}</p>")
+    assert "\n" not in rendered and "<b>" not in rendered and "<回声>" not in rendered
+    assert "&lt;b&gt;" in rendered and "&lt;回声&gt;" in rendered and "&amp;" in rendered
+    assert all(f"<p>{marker}</p>" not in rendered for marker in ("---", "***", "___", "- - -"))
+    assert "不要把" not in rendered and "本章悬念" not in rendered and "本章概要" not in rendered
+    assert "#悬疑# #都市奇谈#" in rendered
+
+    # 发布器实际使用的快照必须与上面逐字一致，而不只是“包含某段文字”。
+    snapshot = build_publication(
+        SimpleNamespace(id=41),
+        SimpleNamespace(id=97, title="雨夜来信", content_md=markdown),
+    )
+    assert snapshot.title == "雨夜来信"
+    assert snapshot.content_text == plain
+    assert snapshot.content_html == rendered
+
+
+def test_body_subheadings_do_not_switch_template_sections():
+    markdown = (
+        "# 第2章 试炼\n\n"
+        "## 本章概要\n\n"
+        "- **本章悬念**：概要里的秘密钩子。\n\n"
+        "---\n\n"
+        "## 章首引子\n\n"
+        "> 引子第一行。\n\n"
+        "> 引子第二行。\n\n"
+        "---\n\n"
+        "## 正文\n\n"
+        "正文第一段。\n\n"
+        "## 第一节 风起\n\n"
+        "正文第二段。\n\n"
+        "### 小节标题\n\n"
+        "正文第三段。\n\n"
+        "## 尾声\n\n"
+        "正文第四段。\n\n"
+        "## 另一个二级标题\n\n"
+        "正文第五段。\n\n"
+        "最后一句是结尾钩子。\n\n"
+        "---\n\n"
+        "## 章节备注\n\n"
+        "- 备注不要发布。\n"
+    )
+    plain = chapter_markdown_to_plain_text(markdown)
+    assert _nonblank_lines(plain) == [
+        "> 引子第一行。",
+        "> 引子第二行。",
+        "正文第一段。",
+        "## 第一节 风起",
+        "正文第二段。",
+        "### 小节标题",
+        "正文第三段。",
+        "## 尾声",
+        "正文第四段。",
+        "## 另一个二级标题",
+        "正文第五段。",
+        "最后一句是结尾钩子。",
+    ]
+    assert plain.rstrip().endswith("最后一句是结尾钩子。")
+    assert "概要里的秘密钩子" not in plain and "备注不要发布" not in plain
+
+    rendered = plain_text_to_html(plain)
+    assert rendered == _paragraphs(
+        "引子第一行。",
+        "引子第二行。",
+        "正文第一段。",
+        "第一节 风起",
+        "正文第二段。",
+        "小节标题",
+        "正文第三段。",
+        "尾声",
+        "正文第四段。",
+        "另一个二级标题",
+        "正文第五段。",
+        "最后一句是结尾钩子。",
+    )
+    assert rendered.endswith("<p>最后一句是结尾钩子。</p>")
+    assert "本章概要" not in rendered and "章节备注" not in rendered and "备注不要发布" not in rendered
+
+
+def test_template_like_subheadings_inside_body_stay_in_the_body():
+    markdown = (
+        "# 第3章 回声\n\n"
+        "## 本章概要\n\n"
+        "- **本章悬念**：概要不应发布。\n\n"
+        "## 章首引子\n\n"
+        "> 引子。\n\n"
+        "## 正文\n\n"
+        "正文开始。\n\n"
+        "## 正文\n\n"
+        "这里的“正文”只是场景小标题。\n\n"
+        "## 章首引子\n\n"
+        "这里的“章首引子”也是正文小标题。\n\n"
+        "## 本章概要\n\n"
+        "这里的“本章概要”同样是正文小标题。\n\n"
+        "## 尾声\n\n"
+        "尾声仍然是正文。\n\n"
+        "钩子必须在最后。\n\n"
+        "## 章节备注\n\n"
+        "- 作者备注不要发布。\n"
+    )
+    plain = chapter_markdown_to_plain_text(markdown)
+    assert _nonblank_lines(plain) == [
+        "> 引子。",
+        "正文开始。",
+        "## 正文",
+        "这里的“正文”只是场景小标题。",
+        "## 章首引子",
+        "这里的“章首引子”也是正文小标题。",
+        "## 本章概要",
+        "这里的“本章概要”同样是正文小标题。",
+        "## 尾声",
+        "尾声仍然是正文。",
+        "钩子必须在最后。",
+    ]
+    assert plain.rstrip().endswith("钩子必须在最后。")
+    assert "概要不应发布" not in plain and "作者备注不要发布" not in plain
+    assert plain_text_to_html(plain) == _paragraphs(
+        "引子。",
+        "正文开始。",
+        "正文",
+        "这里的“正文”只是场景小标题。",
+        "章首引子",
+        "这里的“章首引子”也是正文小标题。",
+        "本章概要",
+        "这里的“本章概要”同样是正文小标题。",
+        "尾声",
+        "尾声仍然是正文。",
+        "钩子必须在最后。",
+    )
+
+
+def test_horizontal_rules_are_skipped_without_harming_dashes_or_lists():
+    text = "\n".join(
+        [
+            "上一段。",
+            "---",
+            "***",
+            "___",
+            "- - -",
+            "* * *",
+            "_ _ _",
+            "------",
+            "  ---  ",
+            "——破折号保留。",
+            "他说---然后停住。",
+            "---正文不是分隔线。",
+            "- 连字符列表项。",
+            "* 星号列表项。",
+            "+ 加号列表项。",
+            "1. 有序列表项。",
+            "2) 括号有序列表项。",
+            "下一段。",
+        ]
+    )
+    rendered = plain_text_to_html(text)
+    assert rendered == _paragraphs(
+        "上一段。",
+        "——破折号保留。",
+        "他说---然后停住。",
+        "---正文不是分隔线。",
+        "连字符列表项。",
+        "星号列表项。",
+        "加号列表项。",
+        "有序列表项。",
+        "括号有序列表项。",
+        "下一段。",
+    )
+    assert "——破折号保留。" in rendered and "他说---然后停住。" in rendered
+    assert all(f"<p>{marker}</p>" not in rendered for marker in ("---", "***", "___", "------"))
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("# 一级标题", "<p>一级标题</p>"),
+        ("## 第二节 风起", "<p>第二节 风起</p>"),
+        ("### 一、钟声 ###", "<p>一、钟声</p>"),
+        ("###### C#", "<p>C#</p>"),
+        ("####### 不是标题", "<p>####### 不是标题</p>"),
+        ("#逆袭#", "<p>#逆袭#</p>"),
+        ("#逆袭# #都市#", "<p>#逆袭# #都市#</p>"),
+        ("#逆袭# 新书上线", "<p>#逆袭# 新书上线</p>"),
+        ("> ## 引用里的小标题", "<p>引用里的小标题</p>"),
+        ("- ## 列表里的小标题", "<p>列表里的小标题</p>"),
+        ("##", ""),
+        ("###   ", ""),
+    ],
+)
+def test_markdown_headings_and_topic_tags_become_safe_paragraph_text(source, expected):
+    assert plain_text_to_html(source) == expected
+
+
+def test_markdown_conversion_still_escapes_every_kind_of_html():
+    text = "\n".join(
+        [
+            "## <img src=x onerror=alert(1)>",
+            "### <script>alert('x')</script> & </p><p>注入</p>",
+            "> <b>引用</b> & “引号”",
+            "- <svg onload=alert(1)>",
+            "#话题# <iframe src=//evil.example>",
+            "<style>p{display:none}</style>",
+            "---<script>alert(2)</script>",
+            "---",
+        ]
+    )
+    rendered = plain_text_to_html(text)
+    assert rendered == _paragraphs(
+        "&lt;img src=x onerror=alert(1)&gt;",
+        "&lt;script&gt;alert('x')&lt;/script&gt; &amp; &lt;/p&gt;&lt;p&gt;注入&lt;/p&gt;",
+        "&lt;b&gt;引用&lt;/b&gt; &amp; “引号”",
+        "&lt;svg onload=alert(1)&gt;",
+        "#话题# &lt;iframe src=//evil.example&gt;",
+        "&lt;style&gt;p{display:none}&lt;/style&gt;",
+        "---&lt;script&gt;alert(2)&lt;/script&gt;",
+    )
+    assert "&lt;script&gt;alert('x')&lt;/script&gt;" in rendered
+    assert "<p>---&lt;script&gt;alert(2)&lt;/script&gt;</p>" in rendered
+    inner = rendered.replace("<p>", "").replace("</p>", "")
+    assert "<" not in inner and ">" not in inner
+
+
+def test_draft_plain_text_keeps_opening_body_and_ending_hook_in_order():
+    plain = draft_plain_text(" 引子。 ", "\n正文第一段。\n\n正文第二段。\n", " 钩子。 ")
+    assert plain == "引子。\n\n正文第一段。\n\n正文第二段。\n\n钩子。"
+    assert plain_text_to_html(plain) == _paragraphs(
+        "引子。",
+        "正文第一段。",
+        "正文第二段。",
+        "钩子。",
+    )
+    assert draft_plain_text(" ", "", "\n") == ""
+
+
+def test_markdown_without_template_sections_is_still_published_as_paragraphs():
+    markdown = "# 旧稿标题\n\n第一段。\n\n## 小标题\n\n第二段。\n"
+    plain = chapter_markdown_to_plain_text(markdown)
+    assert plain == markdown
+    assert plain_text_to_html(plain) == _paragraphs("旧稿标题", "第一段。", "小标题", "第二段。")

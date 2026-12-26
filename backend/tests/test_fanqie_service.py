@@ -100,7 +100,7 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
     ]
     first = recorder.requests[0]
     assert first.method == "GET"
-    assert first.url.path == "/api/author/book/category_list/v0/"
+    assert first.url.path == "/app/book/category_list/v0/"
     assert first.url.params["gender"] == "1"
     assert first.url.params["aid"] == "2503"
     assert first.url.params["app_name"] == "muye_novel"
@@ -108,6 +108,42 @@ async def test_read_routes_send_auth_headers_and_extract_nested_lists(settings):
     assert first.headers["X-Secsdk-Csrf-Token"] == "test-csrf-token"
     assert first.headers["Origin"] == "https://fanqienovel.com"
     assert first.headers["Referer"].startswith("https://fanqienovel.com/")
+    assert recorder.requests[1].url.path == "/app/book/label_list/v0/"
+
+
+async def test_list_labels_accepts_flat_catalog_rows_and_returns_every_gender(settings):
+    recorder = Recorder(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {"label_id": "11", "label_name": "逆袭", "gender": 1, "group_name": "爽文"},
+                        {"label_id": 12, "name": "成长", "gender": "1", "group_name": "成长"},
+                        {"label_id": "13", "label_name": "悬疑", "gender": 0, "group_name": "悬疑"},
+                        {"label_id": "14", "name": "古言", "gender": "0", "group_name": "古言"},
+                    ],
+                },
+            )
+        ]
+    )
+    service = _service(settings, recorder)
+    assert await service.list_labels("1") == [
+        {"id": "11", "name": "逆袭"},
+        {"id": "12", "name": "成长"},
+        {"id": "13", "name": "悬疑"},
+        {"id": "14", "name": "古言"},
+    ]
+    request = recorder.requests[0]
+    assert request.method == "GET"
+    assert request.url.path == "/app/book/label_list/v0/"
+    assert request.url.path != "/api/author/book/group_category_list/v0/"
+    assert request.url.params["gender"] == "1"
+    assert request.url.params["aid"] == "2503"
+    assert request.url.params["app_name"] == "muye_novel"
+    assert request.headers["Cookie"] == "sessionid=test-session; foo=bar"
+    assert request.headers["X-Secsdk-Csrf-Token"] == "test-csrf-token"
 
 
 async def test_create_book_uses_mapped_form_and_never_logs_secret(settings):
@@ -288,13 +324,20 @@ def test_content_conversion_escapes_html_and_skips_author_only_sections():
         "## 正文\n\n第一段 <危险> & 符号。\n\n---\n\n第二段。\n\n## 章节备注\n\n- 备注不要发布。\n"
     )
     plain = chapter_markdown_to_plain_text(markdown)
-    assert "引子。" in plain and "第一段 <危险> & 符号。" in plain
-    assert "本章概要" not in plain and "章节备注" not in plain and "备注不要发布" not in plain
+    assert [line for line in plain.splitlines() if line.strip()] == [
+        "> 引子。",
+        "第一段 <危险> & 符号。",
+        "第二段。",
+    ]
+    assert "不要发布这个。" not in plain and "备注不要发布。" not in plain
     rendered = plain_text_to_html(plain)
-    assert "<p>引子。</p>" in rendered
-    assert "<p>第一段 &lt;危险&gt; &amp; 符号。</p>" in rendered
+    assert rendered == (
+        "<p>引子。</p>"
+        "<p>第一段 &lt;危险&gt; &amp; 符号。</p>"
+        "<p>第二段。</p>"
+    )
     assert "<危险>" not in rendered
-    assert "##" not in rendered and "备注" not in rendered
+    assert "<p>---</p>" not in rendered and "<p>##" not in rendered and "备注" not in rendered
     assert plain_text_to_html(draft_plain_text("引子。", "正文。", "钩子。")) == (
         "<p>引子。</p><p>正文。</p><p>钩子。</p>"
     )
@@ -397,7 +440,11 @@ async def test_fetch_csrf_token_reports_failure_without_echoing_credentials(sett
     assert "X-Secsdk-Csrf-Token" in caught.value.message
     assert "sessionid=test-session" not in caught.value.message
     assert len(requests) > 1
-    assert all(request.url.path.startswith("/api/author/") for request in requests)
+    rules = _rules(settings)
+    attempted_paths = {request.url.path for request in requests}
+    assert attempted_paths <= {route.path for route in rules.routes.values()}
+    assert "/app/book/label_list/v0/" in attempted_paths
+    assert any(path.startswith("/api/author/") for path in attempted_paths)
 
 
 async def test_fetch_csrf_token_stops_on_rate_limit(settings):

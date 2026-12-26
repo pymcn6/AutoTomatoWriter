@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Generator
 from dataclasses import dataclass
+from typing import Iterable
 
 from fastapi import Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .config import Settings
+from .config import IPNetwork, Settings, parse_trusted_proxies
 from .errors import ApiError
 from .models import ApiToken, User, UserSession, utcnow
 from .security import sha256_hex
@@ -96,8 +98,86 @@ def require_ready_principal(
     return principal
 
 
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _parse_ip(value: str | None) -> IPAddress | None:
+    if not value:
+        return None
+    try:
+        parsed = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    # 双栈监听时 IPv4 客户端可能表现为 ::ffff:a.b.c.d，统一按 IPv4 匹配可信网段。
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped
+    return parsed
+
+
+def _is_trusted(address: IPAddress, networks: tuple[IPNetwork, ...]) -> bool:
+    return any(address in network for network in networks)
+
+
+def resolve_client_ip(
+    peer: str | None,
+    forwarded_for: str | Iterable[str] | None = None,
+    trusted_proxies: str | Iterable[str] | None = (),
+) -> str:
+    """从 TCP 对端地址与 X-Forwarded-For 推导客户端地址（纯函数，便于单元测试）。
+
+    - `peer` 是 `request.client.host`，即真正与本服务建立连接的地址，不可由请求头伪造。
+    - 仅当 `peer` 命中 `trusted_proxies`（IP/CIDR 列表）时才查看 X-Forwarded-For；默认
+      空列表，直连部署忽略全部转发头，防止攻击者自填 X-Forwarded-For 换限流键。
+    - 可信代理会把自己看到的地址追加到 X-Forwarded-For 右侧，因此从右向左扫描，返回
+      第一个不在可信网段内的地址；其左侧内容可能由客户端伪造，一律忽略。若整条链
+      都是可信地址，则返回最左地址。
+    - 转发链缺失、含空项/非法地址或格式异常时回退为 `peer`（失败关闭），不把任意
+      客户端可控字符串当作限流键。无法取得对端地址时返回 ``"unknown"``。
+    """
+    peer_ip = _parse_ip(peer)
+    peer_text = str(peer_ip) if peer_ip is not None else (peer.strip() if peer and peer.strip() else "unknown")
+    try:
+        networks = parse_trusted_proxies(trusted_proxies)
+    except ValueError:
+        # 配置损坏时绝不放宽信任范围，退回直连语义。
+        return peer_text
+    if peer_ip is None or not networks or not _is_trusted(peer_ip, networks):
+        return peer_text
+    if forwarded_for is None:
+        values: list[str] = []
+    elif isinstance(forwarded_for, str):
+        values = [forwarded_for]
+    else:
+        values = [str(value) for value in forwarded_for]
+    tokens = [token.strip() for value in values for token in value.split(",")]
+    if not tokens or all(not token for token in tokens):
+        return peer_text
+    last_ip: IPAddress | None = None
+    for token in reversed(tokens):
+        if not token:
+            return peer_text
+        address = _parse_ip(token)
+        if address is None:
+            return peer_text
+        last_ip = address
+        if not _is_trusted(address, networks):
+            return str(address)
+    # 整条链都可信：最左项是链上最早的地址（此前的转发头为空或也由可信代理写入）。
+    return str(last_ip) if last_ip is not None else peer_text
+
+
 def client_ip(request: Request) -> str:
-    # 默认由本机直接对外提供服务，不信任可伪造的转发头。
-    if request.client is not None and request.client.host:
-        return request.client.host
-    return "unknown"
+    """返回登录限流与审计使用的客户端 IP。
+
+    默认只信任 TCP 对端地址（``request.client.host``），完全忽略可伪造的
+    ``X-Forwarded-For``。仅当对端地址属于 ``Settings.trusted_proxies``
+    （环境变量 ``ATW_TRUSTED_PROXIES``，逗号分隔 IP/CIDR）时才解析
+    ``X-Forwarded-For``，并从右向左取第一个不可信地址；详见 :func:`resolve_client_ip`。
+    同一请求的多条 X-Forwarded-For 头按出现顺序合并处理。
+    """
+    peer = request.client.host if request.client is not None else None
+    app = request.scope.get("app") if isinstance(request.scope, dict) else None
+    settings = getattr(getattr(app, "state", None), "settings", None)
+    trusted = getattr(settings, "trusted_proxies", ()) if settings is not None else ()
+    forwarded = request.headers.getlist("x-forwarded-for")
+    return resolve_client_ip(peer, forwarded, trusted)

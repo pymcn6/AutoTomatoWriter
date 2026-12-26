@@ -31,6 +31,13 @@ export function isActiveJob(status: string | null | undefined): boolean {
   return Boolean(status && ACTIVE_JOB_STATUSES.includes(status));
 }
 
+/** 已提交取消、但任务尚未进入终态（running 时后端只在步骤之间停止）。 */
+export function isCancelPending(
+  job: { status?: string | null; cancel_requested?: boolean | null } | null | undefined,
+): boolean {
+  return Boolean(job && job.cancel_requested && isActiveJob(job.status));
+}
+
 const BOOK_STATUS: Record<string, StatusMeta> = {
   draft: { label: "待规划", tone: "neutral" },
   queued: { label: "排队中", tone: "info" },
@@ -83,8 +90,28 @@ function lookup(map: Record<string, StatusMeta>, status: string | null | undefin
   return map[status] ?? { label: status, tone: "neutral" };
 }
 
-export const bookStatusMeta = (status: BookStatus | string | null | undefined) => lookup(BOOK_STATUS, status);
-export const jobStatusMeta = (status: JobStatus | string | null | undefined) => lookup(JOB_STATUS, status);
+export const bookStatusMeta = (
+  status: BookStatus | string | null | undefined,
+  cancelRequested = false,
+): StatusMeta => {
+  if (
+    cancelRequested &&
+    status &&
+    ["queued", "planning", "writing", "waiting_approval", "paused"].includes(status)
+  ) {
+    return { label: "正在停止", tone: "warning" };
+  }
+  return lookup(BOOK_STATUS, status);
+};
+export const jobStatusMeta = (
+  status: JobStatus | string | null | undefined,
+  cancelRequested = false,
+): StatusMeta => {
+  if (cancelRequested && isActiveJob(status)) {
+    return { label: "正在停止", tone: "warning" };
+  }
+  return lookup(JOB_STATUS, status);
+};
 export const publicationStatusMeta = (status: PublicationStatus | string | null | undefined) => lookup(PUBLICATION_STATUS, status);
 export const chapterStatusMeta = (status: string | null | undefined) => lookup(CHAPTER_STATUS, status);
 
@@ -316,9 +343,12 @@ export function resolveBookProgress(book: Book, chapters?: ChapterSummary[]): Bo
   );
 }
 
-export function isChapterReady(chapter: Pick<ChapterSummary, "status" | "word_count_pass">): boolean {
-  if (chapter.word_count_pass) return true;
-  return chapter.status === "completed" || chapter.status === "published";
+/**
+ * 与后端发布接口保持一致：只有 status === "completed" 的章节才可以发布。
+ * word_count_pass 可能先于 status 单独提交，不能单独作为可发布依据。
+ */
+export function isChapterReady(chapter: Pick<ChapterSummary, "status">): boolean {
+  return chapter.status === "completed";
 }
 
 export function percent(value: number, total: number): number {
@@ -382,7 +412,23 @@ export const EMPTY_BOOK_FORM: BookFormState = {
   platform_protagonist_2: "",
 };
 
+/** 后端在 min_words_per_chapter 为 0 或省略时，按目标字数的 80% 向下取整自动推导。 */
+export function derivedMinWords(targetWords: number): number {
+  return Number.isFinite(targetWords) && targetWords > 0 ? Math.floor(targetWords * 0.8) : 0;
+}
+
+/**
+ * 后端没有单独的“最低字数自动”标记：存储值等于目标字数 80% 推导值时按自动处理，
+ * 这样编辑表单不会把自动推导值当成显式值提交，修改目标字数后仍可自动跟随。
+ */
+export function isAutoMinWords(targetWords: number, minWords: number): boolean {
+  if (!Number.isFinite(minWords) || minWords <= 0) return true;
+  return Number.isFinite(targetWords) && minWords === derivedMinWords(targetWords);
+}
+
 export function bookToForm(book: Book): BookFormState {
+  const targetWords = Number(book.target_words_per_chapter ?? 2000);
+  const storedMinWords = Number(book.min_words_per_chapter ?? 0);
   return {
     title: book.title ?? "",
     synopsis: book.synopsis ?? "",
@@ -398,7 +444,7 @@ export function bookToForm(book: Book): BookFormState {
     extra_notes: book.extra_notes ?? "",
     total_chapters: String(book.total_chapters ?? 30),
     target_words_per_chapter: String(book.target_words_per_chapter ?? 2000),
-    min_words_per_chapter: String(book.min_words_per_chapter ?? 0),
+    min_words_per_chapter: String(isAutoMinWords(targetWords, storedMinWords) ? 0 : storedMinWords),
     auto_publish: Boolean(book.auto_publish),
     pause_after_planning: Boolean(book.pause_after_planning),
     sign_pattern: book.sign_pattern === "0" ? "0" : "1",
@@ -416,15 +462,15 @@ export function countCharacters(value: string | null | undefined): number {
   return Array.from((value ?? "").trim()).length;
 }
 
-const REQUIRED_STORY_FIELDS: { key: keyof BookFormState; label: string }[] = [
-  { key: "genre", label: "题材类型" },
-  { key: "tone", label: "作品基调" },
-  { key: "core_hook", label: "核心钩子" },
-  { key: "setting", label: "世界观与背景" },
-  { key: "protagonist", label: "主角设定" },
-  { key: "supporting", label: "重要配角" },
-  { key: "main_conflict", label: "核心冲突" },
-  { key: "innovation", label: "创新点" },
+const REQUIRED_STORY_FIELDS: { key: keyof BookFormState; label: string; max: number }[] = [
+  { key: "genre", label: "题材类型", max: 120 },
+  { key: "tone", label: "作品基调", max: 2000 },
+  { key: "core_hook", label: "核心钩子", max: 2000 },
+  { key: "setting", label: "世界观与背景", max: 4000 },
+  { key: "protagonist", label: "主角设定", max: 4000 },
+  { key: "supporting", label: "重要配角", max: 4000 },
+  { key: "main_conflict", label: "核心冲突", max: 4000 },
+  { key: "innovation", label: "创新点", max: 2000 },
 ];
 
 export function validateBookForm(form: BookFormState): BookFormErrors {
@@ -439,9 +485,17 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
   else if (synopsisCount < 50 || synopsisCount > 500) errors.synopsis = "简介需为 50–500 个字符，请调整长度。";
 
   for (const field of REQUIRED_STORY_FIELDS) {
-    if (countCharacters(String(form[field.key])) < 2) {
+    const count = countCharacters(String(form[field.key]));
+    if (count < 2) {
       errors[field.key] = `请填写${field.label}（至少 2 个字）。`;
+    } else if (count > field.max) {
+      errors[field.key] = `${field.label}不能超过 ${field.max} 个字符（当前 ${count} 个）。`;
     }
+  }
+
+  const extraNotesCount = countCharacters(form.extra_notes);
+  if (extraNotesCount > 8000) {
+    errors.extra_notes = `补充说明不能超过 8000 个字符（当前 ${extraNotesCount} 个）。`;
   }
 
   let total: number | null = null;
@@ -450,8 +504,9 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
   else if (!/^\d+$/.test(totalRaw)) errors.total_chapters = "总章节数需为整数。";
   else {
     total = Number(totalRaw);
-    if (total < 5 || total > 200) errors.total_chapters = "总章节数需在 5–200 之间。";
-    else errors.total_chapters = undefined;
+    if (!Number.isSafeInteger(total) || total < 1) {
+      errors.total_chapters = "总章节数需为正整数，且不能超出可保存的数值范围。";
+    } else errors.total_chapters = undefined;
   }
 
   let target: number | null = null;
@@ -460,8 +515,9 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
   else if (!/^\d+$/.test(targetRaw)) errors.target_words_per_chapter = "目标字数需为整数。";
   else {
     target = Number(targetRaw);
-    if (target < 1500 || target > 10000) errors.target_words_per_chapter = "目标字数需在 1500–10000 之间。";
-    else errors.target_words_per_chapter = undefined;
+    if (!Number.isSafeInteger(target) || target < 1) {
+      errors.target_words_per_chapter = "目标字数需为正整数，且不能超出可保存的数值范围。";
+    } else errors.target_words_per_chapter = undefined;
   }
 
   const minRaw = form.min_words_per_chapter.trim();
@@ -470,9 +526,9 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
   else {
     const min = Number(minRaw);
     if (min === 0) errors.min_words_per_chapter = undefined;
-    else if (min < 1000) errors.min_words_per_chapter = "最低字数需为 0，或不少于 1000 字。";
-    else if (target !== null && min > target) errors.min_words_per_chapter = "最低字数不能高于每章目标字数。";
-    else if (min > 10000) errors.min_words_per_chapter = "最低字数不能高于 10000 字。";
+    else if (!Number.isSafeInteger(min) || min < 0) {
+      errors.min_words_per_chapter = "最低字数需为非负整数，且不能超出可保存的数值范围。";
+    } else if (target !== null && min > target) errors.min_words_per_chapter = "最低字数不能高于每章目标字数。";
     else errors.min_words_per_chapter = undefined;
   }
 
@@ -487,6 +543,32 @@ export function validateBookForm(form: BookFormState): BookFormErrors {
   const categoryName = form.platform_category_name.trim();
   if (Boolean(categoryId) !== Boolean(categoryName)) {
     errors.category = "请同时填写分类 ID 与分类名称，或两项都留空。";
+  } else if (countCharacters(categoryId) > 60) {
+    errors.category = "分类 ID 不能超过 60 个字符。";
+  } else if (countCharacters(categoryName) > 120) {
+    errors.category = "分类名称不能超过 120 个字符。";
+  }
+
+  if (form.platform_labels.length > 20) {
+    errors.platform_labels = `平台标签最多选择 20 个（当前 ${form.platform_labels.length} 个）。`;
+  } else if (
+    form.platform_labels.some((label) => {
+      const id = String(label.id ?? "").trim();
+      return !id || countCharacters(id) > 80;
+    })
+  ) {
+    errors.platform_labels = "平台标签 ID 不能为空，且不能超过 80 个字符。";
+  } else if (form.platform_labels.some((label) => countCharacters(String(label.name ?? "")) > 120)) {
+    errors.platform_labels = "平台标签名称不能超过 120 个字符。";
+  }
+
+  const protagonist1Count = countCharacters(form.platform_protagonist_1);
+  if (protagonist1Count > 5) {
+    errors.platform_protagonist_1 = `主角姓名 1 不能超过 5 个字符（当前 ${protagonist1Count} 个）。`;
+  }
+  const protagonist2Count = countCharacters(form.platform_protagonist_2);
+  if (protagonist2Count > 5) {
+    errors.platform_protagonist_2 = `主角姓名 2 不能超过 5 个字符（当前 ${protagonist2Count} 个）。`;
   }
 
   return errors;
@@ -534,14 +616,20 @@ export interface CodeChangeErrors {
 
 export function validateCodeChange(current: string, next: string, confirm: string): CodeChangeErrors {
   const errors: CodeChangeErrors = {};
+  // 后端 ChangeCodeRequest 设置了 str_strip_whitespace=True，长度与“是否相同”的判断都基于 trim 后的值。
   const currentTrimmed = current.trim();
+  const nextTrimmed = next.trim();
+  const confirmTrimmed = confirm.trim();
   if (!currentTrimmed) errors.current = "请输入当前授权码。";
+  else if (countCharacters(currentTrimmed) > 256) errors.current = "当前授权码不能超过 256 个字符。";
+  const nextCount = countCharacters(nextTrimmed);
   if (!next) errors.next = "请输入新授权码。";
-  else if (!next.trim()) errors.next = "新授权码不能全为空格。";
-  else if (next.length < 8 || next.length > 64) errors.next = "新授权码需为 8–64 位。";
-  else if (next === currentTrimmed) errors.next = "新授权码不能与当前授权码相同。";
+  else if (!nextTrimmed) errors.next = "新授权码不能全为空格。";
+  else if (nextCount < 8 || nextCount > 64) errors.next = "新授权码需为 8–64 位（不包含首尾空格）。";
+  else if (nextTrimmed === currentTrimmed) errors.next = "新授权码不能与当前授权码相同。";
   if (!confirm) errors.confirm = "请再次输入新授权码。";
-  else if (confirm !== next) errors.confirm = "两次输入的新授权码不一致。";
+  else if (!confirmTrimmed) errors.confirm = "请再次输入新授权码。";
+  else if (confirmTrimmed !== nextTrimmed) errors.confirm = "两次输入的新授权码不一致。";
   return errors;
 }
 
@@ -578,24 +666,41 @@ export interface ModelFormContext {
   hasKey: boolean;
   /** 编辑前的服务商；切换服务商后，后端不会沿用旧密钥。 */
   initialProvider?: Provider;
+  /** 编辑前的接口地址；改变请求目的地后必须重新填写 API Key。 */
+  initialBaseUrl?: string;
 }
 
 export function validateModelForm(form: ModelFormState, context: ModelFormContext): ModelFormErrors {
   const errors: ModelFormErrors = {};
-  if (!form.name.trim()) errors.name = "请填写显示名称。";
-  if (!form.model_name.trim()) errors.model_name = "请填写模型名称。";
+  const nameCount = countCharacters(form.name);
+  if (nameCount === 0) errors.name = "请填写显示名称。";
+  else if (nameCount > 80) errors.name = `显示名称不能超过 80 个字符（当前 ${nameCount} 个）。`;
+  const modelNameCount = countCharacters(form.model_name);
+  if (modelNameCount === 0) errors.model_name = "请填写模型名称。";
+  else if (modelNameCount > 200) errors.model_name = `模型名称不能超过 200 个字符（当前 ${modelNameCount} 个）。`;
   if (form.provider !== "mock") {
-    if (!form.base_url.trim()) errors.base_url = "请填写接口地址（Base URL）。";
-    else if (!/^https?:\/\/\S+$/i.test(form.base_url.trim())) {
+    const baseUrl = form.base_url.trim();
+    if (!baseUrl) errors.base_url = "请填写接口地址（Base URL）。";
+    else if (countCharacters(baseUrl) > 500) errors.base_url = "接口地址不能超过 500 个字符。";
+    else if (!/^https?:\/\/\S+$/i.test(baseUrl)) {
       errors.base_url = "接口地址需以 http:// 或 https:// 开头。";
     }
   }
   if (form.provider !== "mock") {
     const providerChanged = Boolean(context.initialProvider && context.initialProvider !== form.provider);
-    const keyRequired = !context.isEdit || providerChanged || !context.hasKey;
-    if (keyRequired && !form.api_key.trim()) {
+    const baseUrlChanged =
+      typeof context.initialBaseUrl === "string" &&
+      context.initialBaseUrl.trim().replace(/\/+$/, "") !== form.base_url.trim().replace(/\/+$/, "");
+    const destinationChanged = providerChanged || baseUrlChanged;
+    const keyRequired = !context.isEdit || destinationChanged || !context.hasKey;
+    const keyCount = countCharacters(form.api_key);
+    if (keyCount > 4000) {
+      errors.api_key = `API Key 不能超过 4000 个字符（当前 ${keyCount} 个）。`;
+    } else if (keyRequired && keyCount === 0) {
       errors.api_key = providerChanged
         ? "切换服务商后需要重新填写 API Key。"
+        : baseUrlChanged
+          ? "修改接口地址后需要重新填写 API Key，旧密钥不会发送到新地址。"
         : !context.isEdit
           ? "真实模型需要填写 API Key；仅模拟模型可以不填。"
           : "当前模型尚未保存 API Key，请填写。";
@@ -657,4 +762,22 @@ export function buildModelPayload(form: ModelFormState): ModelWritePayload {
   const key = form.api_key.trim();
   if (!isMock && key) payload.api_key = key;
   return payload;
+}
+
+/**
+ * 登录成功后只恢复同源的站内路径（path + search + hash），拒绝外部地址与登录页自身。
+ */
+export function resolveSafeRedirect(raw: unknown, fallback = "/"): string {
+  if (typeof raw !== "string") return fallback;
+  const candidate = raw.trim();
+  if (!candidate.startsWith("/") || candidate.startsWith("//") || candidate.startsWith("/\\")) return fallback;
+  try {
+    const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+    const resolved = new URL(candidate, origin);
+    if (resolved.origin !== origin) return fallback;
+    if (resolved.pathname === "/login" || resolved.pathname === "/change-code") return fallback;
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+  } catch {
+    return fallback;
+  }
 }

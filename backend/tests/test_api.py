@@ -34,12 +34,14 @@ from app.models import (
     RuleVersion,
     User,
     UserSession,
+    plan_input_digest,
 )
 from app.rules import rule_refresh_loop
-from app.security import SecretBox, new_access_code
+from app.security import new_access_code
 from app.serializers import utc_text
 from app.services.fanqie import FanqieAccountService
 from app.services.llm import LLMResult, LLMService, resolve_models_for_role
+from app.services.model_security import MODEL_KEY_TOKEN_PREFIX, BoundModelKeyBox
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 H = {"X-Requested-With": "AutoTomatoWriter"}
@@ -580,16 +582,18 @@ def test_books_crud_validation_and_min_words(api_settings: Settings, client: Tes
     assert invalid_error["code"] == "VALIDATION_ERROR"
     assert isinstance(invalid_error["extra"], dict)
 
-    too_small_min = client.post(
-        "/api/books", headers=H, json=book_payload(min_words_per_chapter=500)
-    )
-    assert too_small_min.status_code == 422
-    assert error_of(too_small_min)["code"] == "VALIDATION_ERROR"
-
-    too_many_chapters = client.post(
-        "/api/books", headers=H, json=book_payload(total_chapters=3)
-    )
-    assert too_many_chapters.status_code == 422
+    # 不再设置 5–200 章、至少 1000 字等业务上限；0 章和非正目标字数仍无意义。
+    for invalid_counts in (
+        {"total_chapters": 0},
+        {"target_words_per_chapter": 0},
+        {"min_words_per_chapter": -1},
+        {"min_words_per_chapter": 3000, "target_words_per_chapter": 2000},
+    ):
+        invalid_numbers = client.post(
+            "/api/books", headers=H, json=book_payload(**invalid_counts)
+        )
+        assert invalid_numbers.status_code == 422
+        assert error_of(invalid_numbers)["code"] == "VALIDATION_ERROR"
 
     created_response = client.post("/api/books", headers=H, json=book_payload())
     assert created_response.status_code == 201, created_response.text
@@ -620,6 +624,23 @@ def test_books_crud_validation_and_min_words(api_settings: Settings, client: Tes
         "style_md": "",
     }
     assert created["extra_notes"] == ""
+
+    # 用户的长篇参数可直接创建：600 章、每章目标 4000、最低 3600、低至 500 的最低保底。
+    long_book = client.post(
+        "/api/books",
+        headers=H,
+        json=book_payload(
+            title="长篇无上限",
+            total_chapters=600,
+            target_words_per_chapter=4000,
+            min_words_per_chapter=3600,
+        ),
+    )
+    assert long_book.status_code == 201, long_book.text
+    assert long_book.json()["total_chapters"] == 600
+    assert long_book.json()["target_words_per_chapter"] == 4000
+    assert long_book.json()["min_words_per_chapter"] == 3600
+    assert client.delete(f"/api/books/{long_book.json()['id']}", headers=H).status_code == 200
 
     listing = client.get("/api/books").json()
     assert [item["id"] for item in listing] == [book_id]
@@ -666,18 +687,18 @@ def test_books_crud_validation_and_min_words(api_settings: Settings, client: Tes
     assert patched["synopsis"] == created["synopsis"]
     assert patched["status"] == "draft"
 
-    # 显式最低字数在 1000 到目标字数之间。
+    # 显式最低字数不再要求至少 1000；只需不为负且不高于目标字数。
     explicit_min = client.patch(
         f"/api/books/{book_id}", headers=H, json={"min_words_per_chapter": 2000}
     )
     assert explicit_min.status_code == 200
     assert explicit_min.json()["min_words_per_chapter"] == 2000
 
-    too_low = client.patch(
+    lower_min = client.patch(
         f"/api/books/{book_id}", headers=H, json={"min_words_per_chapter": 500}
     )
-    assert too_low.status_code == 400
-    assert error_of(too_low)["code"] == "INVALID_WORD_COUNT"
+    assert lower_min.status_code == 200
+    assert lower_min.json()["min_words_per_chapter"] == 500
 
     higher_min = client.patch(
         f"/api/books/{book_id}", headers=H, json={"min_words_per_chapter": 2800}
@@ -698,6 +719,31 @@ def test_books_crud_validation_and_min_words(api_settings: Settings, client: Tes
     )
     assert reset_min.status_code == 200
     assert reset_min.json()["min_words_per_chapter"] == 1760
+
+    # 超过旧上限的每章目标/最低字数同样允许保存。
+    above_old_limits = client.patch(
+        f"/api/books/{book_id}",
+        headers=H,
+        json={"target_words_per_chapter": 12000, "min_words_per_chapter": 11000},
+    )
+    assert above_old_limits.status_code == 200
+    assert above_old_limits.json()["target_words_per_chapter"] == 12000
+    assert above_old_limits.json()["min_words_per_chapter"] == 11000
+
+    below_old_limits = client.patch(
+        f"/api/books/{book_id}",
+        headers=H,
+        json={"target_words_per_chapter": 200, "min_words_per_chapter": 100},
+    )
+    assert below_old_limits.status_code == 200
+    assert below_old_limits.json()["target_words_per_chapter"] == 200
+    assert below_old_limits.json()["min_words_per_chapter"] == 100
+
+    # 600 章的全量发布清单不被旧的 500 项/100000 序号上限拦截。
+    from app.schemas import PublishBookRequest
+
+    publish_all = PublishBookRequest(chapter_numbers=list(range(1, 601)))
+    assert publish_all.chapter_numbers is not None and len(publish_all.chapter_numbers) == 600
 
     bad_patch = client.patch(f"/api/books/{book_id}", headers=H, json={"title": "x"})
     assert bad_patch.status_code == 422
@@ -882,7 +928,15 @@ def test_approve_plan_only_from_waiting_approval(api_settings: Settings, client:
         row = db.get(Job, job_id)
         row.status = "waiting_approval"
         row.current_stage = "等待确认规划"
-        db.get(Book, book_id).status = "waiting_approval"
+        book_row = db.get(Book, book_id)
+        book_row.status = "waiting_approval"
+        book_row.outline_json = {
+            "chapters": [
+                {"chapterNumber": number}
+                for number in range(1, book_row.total_chapters + 1)
+            ]
+        }
+        book_row.plan_input_hash = plan_input_digest(book_row)
         db.commit()
 
     approved = client.post(f"/api/jobs/{job_id}/approve-plan", headers=H)
@@ -1018,8 +1072,16 @@ def test_model_secret_storage_updates_and_routes(
         row = db.get(LLMModel, real_id)
         assert row is not None
         assert row.api_key_encrypted and secret not in row.api_key_encrypted
-        assert row.api_key_encrypted.startswith("gAAAA")
-        assert SecretBox(api_settings.master_key_path).decrypt(row.api_key_encrypted) == secret
+        assert row.api_key_encrypted.startswith(MODEL_KEY_TOKEN_PREFIX)
+        assert (
+            BoundModelKeyBox(api_settings.master_key_path).decrypt(
+                row.api_key_encrypted,
+                model_id=real_id,
+                provider="deepseek",
+                base_url="https://api.deepseek.com/v1",
+            )
+            == secret
+        )
     assert api_settings.master_key_path.is_file()
 
     # 列表与详情都不含明文密钥。
@@ -1058,7 +1120,15 @@ def test_model_secret_storage_updates_and_routes(
     assert rotated.json()["key_hint"].endswith("7654")
     with client.app.state.session_factory() as db:
         row = db.get(LLMModel, real_id)
-        assert SecretBox(api_settings.master_key_path).decrypt(row.api_key_encrypted) == rotated_secret
+        assert (
+            BoundModelKeyBox(api_settings.master_key_path).decrypt(
+                row.api_key_encrypted,
+                model_id=real_id,
+                provider="deepseek",
+                base_url="https://api.deepseek.com/v1",
+            )
+            == rotated_secret
+        )
 
     # 切换真实供应商必须显式提供新密钥，且失败时原记录不被修改。
     switch_without_key = client.patch(

@@ -10,6 +10,7 @@ from typing import Any, Callable
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .bootstrap import bootstrap_admin
@@ -21,6 +22,7 @@ from .rules import RuleService, rule_refresh_loop
 from .security import LoginThrottle
 from .services.fanqie import FanqieAccountService, FanqieService
 from .services.llm import LLMService
+from .services.model_security import migrate_legacy_model_keys
 from .services.workspaces import WorkspaceService
 from .worker import JobWorker
 
@@ -122,6 +124,143 @@ def _validation_message(errors: list[dict[str, Any]]) -> str:
     return f"请求参数校验失败：{field} {msg}。"
 
 
+_SECURITY_HEADER_DEFAULTS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+    (b"cross-origin-opener-policy", b"same-origin"),
+)
+
+
+def _with_security_headers(message: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+    """在下游响应头基础上按 setdefault 语义补齐安全头，保留下游显式设置的值。"""
+    headers = list(message.get("headers") or [])
+    existing = {name.lower() for name, _ in headers}
+    defaults = list(_SECURITY_HEADER_DEFAULTS)
+    if str(scope.get("path") or "").startswith("/api"):
+        defaults.append((b"cache-control", b"no-store"))
+    else:
+        defaults.append((b"content-security-policy", _CSP.encode("latin-1")))
+    for name, value in defaults:
+        if name not in existing:
+            headers.append((name, value))
+    updated = dict(message)
+    updated["headers"] = headers
+    return updated
+
+
+class HttpSecurityMiddleware:
+    """纯 ASGI 安全中间件：在读取层限制请求体，并为所有响应补齐安全头。
+
+    M-01：请求体上限不能只信 Content-Length。进入路由/JSON 解析之前，直接按 ASGI
+    ``receive`` 消息累计实际字节（chunked、无 Content-Length 同样生效）；超过上限立即
+    返回 413 并带 ``Connection: close``，不再调用 ``receive()``，因此不会把超限请求体
+    完整读入，也不会进入认证与 Pydantic 解析。未超限时把已读字节重放给下游，普通 JSON
+    请求行为不变。先声明 Content-Length 且已超限的请求甚至不会触发一次 receive。
+    """
+
+    def __init__(self, app: Any, *, max_bytes: int = 0) -> None:
+        self.app = app
+        self.max_bytes = max(0, int(max_bytes or 0))
+
+    async def _send_error(
+        self,
+        scope: dict[str, Any],
+        send: Callable[[dict[str, Any]], Any],
+        status: int,
+        code: str,
+        message: str,
+        *,
+        close: bool = False,
+    ) -> None:
+        headers = {"Connection": "close"} if close else None
+        response = _error_response(status, code, message, headers=headers)
+        start = {
+            "type": "http.response.start",
+            "status": response.status_code,
+            "headers": list(response.raw_headers),
+        }
+        try:
+            await send(_with_security_headers(start, scope))
+            await send({"type": "http.response.body", "body": response.body, "more_body": False})
+        except Exception:  # noqa: BLE001 - 客户端已断开时忽略发送失败
+            pass
+
+    async def _send_too_large(
+        self, scope: dict[str, Any], send: Callable[[dict[str, Any]], Any]
+    ) -> None:
+        await self._send_error(
+            scope,
+            send,
+            413,
+            "REQUEST_TOO_LARGE",
+            "请求体过大，请缩减提交内容后重试。",
+            close=True,
+        )
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                message = _with_security_headers(message, scope)
+            await send(message)
+
+        max_bytes = self.max_bytes
+        if max_bytes <= 0:
+            await self.app(scope, receive, send_with_headers)
+            return
+
+        headers = Headers(scope=scope)
+        for raw_length in headers.getlist("content-length"):
+            try:
+                declared = int(raw_length)
+            except (TypeError, ValueError):
+                declared = None
+            if declared is not None and declared > max_bytes:
+                await self._send_too_large(scope, send)
+                return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            message_type = message.get("type")
+            if message_type == "http.disconnect":
+                await self._send_error(
+                    scope, send, 400, "BAD_REQUEST", "请求体读取中断。", close=True
+                )
+                return
+            if message_type != "http.request":
+                continue
+            body = message.get("body", b"") or b""
+            if body:
+                total += len(body)
+                if total > max_bytes:
+                    # 丢弃当前块并立即返回；不读取剩余请求体。
+                    await self._send_too_large(scope, send)
+                    return
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        replay_body = b"".join(chunks)
+        replayed = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": replay_body, "more_body": False}
+            # 请求体已交付完毕；后续 disconnect 语义继续由原始 receive 提供。
+            return await receive()
+
+        await self.app(scope, replay_receive, send_with_headers)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
@@ -130,6 +269,7 @@ async def lifespan(app: FastAPI):
         bootstrap_admin(db, settings)
         app.state.rule_service.bootstrap(db)
         app.state.fanqie_account.purge_legacy_qr_state(db)
+        migrate_legacy_model_keys(db, settings)
     tasks: list[asyncio.Task[Any]] = []
     if app.state.worker_enabled:
         app.state.worker.recover()
@@ -219,6 +359,7 @@ def create_app(
         bootstrap_admin(db, settings)
         rule_service.bootstrap(db)
         fanqie_account.purge_legacy_qr_state(db)
+        migrate_legacy_model_keys(db, settings)
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -269,32 +410,12 @@ def create_app(
         logger.exception("接口发生未预期异常", exc_info=exc)
         return _error_response(500, "INTERNAL_ERROR", "服务器内部错误，请稍后重试。")
 
-    @app.middleware("http")
-    async def security_and_limits(request: Request, call_next):
-        max_bytes = int(settings.max_request_bytes or 0)
-        if max_bytes > 0:
-            raw_length = request.headers.get("content-length")
-            if raw_length:
-                try:
-                    declared = int(raw_length)
-                except ValueError:
-                    declared = 0
-                if declared > max_bytes:
-                    return _error_response(
-                        413, "REQUEST_TOO_LARGE", "请求体过大，请缩减提交内容后重试。"
-                    )
-        response = await call_next(request)
-        headers = response.headers
-        headers.setdefault("X-Content-Type-Options", "nosniff")
-        headers.setdefault("X-Frame-Options", "DENY")
-        headers.setdefault("Referrer-Policy", "no-referrer")
-        headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-        if request.url.path.startswith("/api"):
-            headers.setdefault("Cache-Control", "no-store")
-        else:
-            headers.setdefault("Content-Security-Policy", _CSP)
-        return response
+    # M-01：用纯 ASGI 中间件在 receive 层按实际字节限体，替换原先只检查 Content-Length
+    # 的 BaseHTTPMiddleware 实现；安全响应头在同一中间件中补齐。
+    app.add_middleware(
+        HttpSecurityMiddleware,
+        max_bytes=int(settings.max_request_bytes or 0),
+    )
 
     app.include_router(health.router)
     app.include_router(auth.router)

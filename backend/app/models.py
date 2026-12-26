@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -9,10 +11,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -21,6 +25,85 @@ from .db import Base
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# 只有这些作品设置会影响规划或正文。发布元数据、自动发布开关和暂停开关不会改变正文。
+PLAN_INPUT_FIELDS = (
+    "title",
+    "synopsis",
+    "genre",
+    "audience",
+    "tone",
+    "core_hook",
+    "setting",
+    "protagonist",
+    "supporting",
+    "main_conflict",
+    "innovation",
+    "extra_notes",
+    "total_chapters",
+    "min_words_per_chapter",
+    "target_words_per_chapter",
+    "sign_pattern",
+)
+PLAN_DIGEST_VERSION = "atw-plan-v1"
+
+
+def plan_input_digest(source: Any) -> str:
+    """计算规划/写作输入的稳定摘要；支持 ORM 对象或列值映射。"""
+    if isinstance(source, dict):
+        payload = {field: source.get(field) for field in PLAN_INPUT_FIELDS}
+    else:
+        payload = {field: getattr(source, field) for field in PLAN_INPUT_FIELDS}
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(
+        (PLAN_DIGEST_VERSION + "\0" + canonical).encode("utf-8")
+    ).hexdigest()
+
+
+def planned_chapter_numbers(book: Book) -> list[int]:
+    """返回当前 outline_json 中的连续章号；结构不完整或章数不符时返回空列表。"""
+    total = int(book.total_chapters or 0)
+    if total < 1:
+        return []
+    outline = book.outline_json
+    if not isinstance(outline, dict):
+        return []
+    raw = outline.get("chapters")
+    if not isinstance(raw, list) or len(raw) != total:
+        return []
+    numbers: list[int] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return []
+        value = item.get("chapterNumber")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return []
+        if value < 1 or value > total:
+            return []
+        numbers.append(value)
+    expected = list(range(1, total + 1))
+    return expected if sorted(numbers) == expected else []
+
+
+def plan_is_current(book: Book) -> bool:
+    """规划必须同时匹配生成时的输入摘要，且恰好覆盖 1..total_chapters。"""
+    if not book.plan_input_hash:
+        return False
+    if book.plan_input_hash != plan_input_digest(book):
+        return False
+    return planned_chapter_numbers(book) == list(range(1, int(book.total_chapters or 0) + 1))
+
+
+def chapter_in_current_plan(book: Book, chapter_number: int) -> bool:
+    if isinstance(chapter_number, bool):
+        return False
+    total = int(book.total_chapters or 0)
+    if chapter_number < 1 or chapter_number > total:
+        return False
+    return plan_is_current(book) and chapter_number in planned_chapter_numbers(book)
 
 
 class User(Base):
@@ -156,6 +239,7 @@ class Book(Base):
     outline_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     writing_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     calendar_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    plan_input_hash: Mapped[str | None] = mapped_column(String(64))
     fanqie_book_id: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -238,8 +322,38 @@ class Publication(Base):
     chapter: Mapped[Chapter] = relationship(back_populates="publication")
 
 
+class PublicationReceipt(Base):
+    """远端副作用的持久回执；不挂级联外键，即使本地作品/发布记录消失也保留结果。"""
+
+    __tablename__ = "publication_receipts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    publication_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    book_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    chapter_number: Mapped[int | None] = mapped_column(Integer)
+    job_id: Mapped[int | None] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(30), nullable=False, default="succeeded")
+    remote_book_id: Mapped[str | None] = mapped_column(String(100))
+    remote_item_id: Mapped[str | None] = mapped_column(String(100))
+    volume_id: Mapped[str | None] = mapped_column(String(100))
+    volume_name: Mapped[str | None] = mapped_column(String(200))
+    detail: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index(
+            "uq_jobs_active_book",
+            "book_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('queued', 'running', 'waiting_approval', 'paused')"
+            ),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     book_id: Mapped[int] = mapped_column(
@@ -252,6 +366,7 @@ class Job(Base):
     auto_publish: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     current_stage: Mapped[str] = mapped_column(String(40), nullable=False, default="等待开始")
     current_chapter: Mapped[int | None] = mapped_column(Integer)
+    plan_input_hash: Mapped[str | None] = mapped_column(String(64))
     error_code: Mapped[str | None] = mapped_column(String(80))
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

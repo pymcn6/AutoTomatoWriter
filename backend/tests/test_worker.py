@@ -974,6 +974,8 @@ def test_worker_recover_requeues_running_jobs_and_flags_interrupted_publish(tmp_
         configure_fanqie(client)
         book = create_book(client, title="重启恢复测试", total_chapters=5, auto_publish=True)
         book_id = book["id"]
+        other = create_book(client, title="重启取消测试", total_chapters=1, auto_publish=False)
+        other_book_id = other["id"]
     titles = ["潮声初起", "旧信重逢", "雨夜来客", "灯火背后", "一封回信"]
     with setup_app.state.session_factory() as db:
         book_row = db.get(Book, book_id)
@@ -1042,7 +1044,7 @@ def test_worker_recover_requeues_running_jobs_and_flags_interrupted_publish(tmp_
         )
         db.add(pub)
         cancelled_job = Job(
-            book_id=book_id,
+            book_id=other_book_id,
             status="running",
             cancel_requested=True,
             plan_approved=True,

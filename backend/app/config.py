@@ -1,16 +1,43 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def _as_bool(value: str | None, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_trusted_proxies(
+    raw: str | Iterable[str] | None,
+) -> tuple[IPNetwork, ...]:
+    """把逗号分隔的 IP/CIDR 配置解析为网段；非法条目抛出 ValueError（启动时快速失败）。"""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [part for part in raw.split(",")]
+    else:
+        items = [part for entry in raw for part in str(entry).split(",")]
+    networks: list[IPNetwork] = []
+    for item in items:
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(text, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"ATW_TRUSTED_PROXIES 含无效的 IP/CIDR：{text!r}") from exc
+    return tuple(networks)
 
 
 @dataclass(frozen=True)
@@ -29,6 +56,15 @@ class Settings:
     session_days: int
     session_cookie_name: str
     max_request_bytes: int
+    # 可信反向代理的 IP/CIDR，逗号分隔或逐项给出；默认为空表示只信任 TCP 对端地址，
+    # 忽略客户端可伪造的 X-Forwarded-For。放在末尾并带默认值，兼容手工构造的 Settings。
+    trusted_proxies: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw = self.trusted_proxies
+        if not isinstance(raw, tuple) or any(not isinstance(item, str) for item in raw):
+            normalized = tuple(str(net) for net in parse_trusted_proxies(raw))
+            object.__setattr__(self, "trusted_proxies", normalized)
 
     @property
     def master_key_path(self) -> Path:
@@ -76,12 +112,18 @@ class Settings:
                 "ATW_RULE_FEED_URL",
                 "https://cdn.jsdelivr.net/gh/pymcn6/AutoTomatoWriter@main/rules/fanqie.json",
             ),
-            rule_refresh_hours=float(os.getenv("ATW_RULE_REFRESH_HOURS", "24")),
+            # 默认关闭自动拉取规则（M-05）：规则源可变且未验签，只有显式配置正数小时数才开启。
+            rule_refresh_hours=float(os.getenv("ATW_RULE_REFRESH_HOURS", "0")),
             worker_enabled=_as_bool(os.getenv("ATW_WORKER_ENABLED"), True),
-            cookie_secure=_as_bool(os.getenv("ATW_COOKIE_SECURE"), False),
+            # 默认要求 HTTPS 才发送会话 Cookie（H-02）；本地纯 HTTP 开发需显式设 false。
+            cookie_secure=_as_bool(os.getenv("ATW_COOKIE_SECURE"), True),
             session_days=int(os.getenv("ATW_SESSION_DAYS", "7")),
             session_cookie_name=os.getenv("ATW_SESSION_COOKIE", "atw_session"),
             max_request_bytes=int(os.getenv("ATW_MAX_REQUEST_BYTES", "1048576")),
+            trusted_proxies=tuple(
+                str(net)
+                for net in parse_trusted_proxies(os.getenv("ATW_TRUSTED_PROXIES", ""))
+            ),
         )
 
 

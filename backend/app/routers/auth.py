@@ -65,34 +65,58 @@ def login(
 ) -> JSONResponse:
     throttle = request.app.state.login_throttle
     key = client_ip(request)
-    retry_after = throttle.retry_after(key)
-    if retry_after > 0:
+    # 在昂贵的 Argon2 校验之前原子预留名额：并发到达的同一来源请求共享同一失败预算，
+    # 不会全部先通过 retry_after 检查再各自执行一次哈希校验。
+    attempt = throttle.reserve(key)
+    if attempt is None:
+        retry_after = throttle.retry_after(key)
+        if retry_after <= 0:
+            # 未锁定但并发名额已满：说明同一来源的验证正在进行，快速失败以限制 CPU/内存峰值。
+            retry_after = 1
+            message = "登录验证正在进行，请稍后重试。"
+        else:
+            message = f"登录尝试过于频繁，请在 {retry_after} 秒后重试。"
         raise ApiError(
             429,
             "LOGIN_THROTTLED",
-            f"登录尝试过于频繁，请在 {retry_after} 秒后重试。",
+            message,
             extra={"retry_after": retry_after},
             headers={"Retry-After": str(retry_after)},
         )
-    user = db.scalar(select(User).order_by(User.id.asc()).limit(1))
-    if user is None or not verify_access_code(user.access_code_hash, payload.access_code):
-        throttle.record_failure(key)
-        raise ApiError(401, "INVALID_ACCESS_CODE", "授权码不正确，请重新输入。")
-    throttle.reset(key)
-    if needs_rehash(user.access_code_hash):
-        user.access_code_hash = hash_access_code(payload.access_code)
-    now = utcnow()
-    # 顺手清理已过期会话，避免会话表无限增长。
-    db.execute(delete(UserSession).where(UserSession.expires_at <= now))
-    raw_token = new_session_token()
-    session = UserSession(
-        user_id=user.id,
-        token_hash=sha256_hex(raw_token),
-        expires_at=now + timedelta(days=settings.session_days),
-        user_agent=(request.headers.get("user-agent") or "")[:300] or None,
-    )
-    db.add(session)
-    db.commit()
+    try:
+        user = db.scalar(select(User).order_by(User.id.asc()).limit(1))
+        if user is None or not verify_access_code(user.access_code_hash, payload.access_code):
+            throttle.record_failure(attempt)
+            raise ApiError(401, "INVALID_ACCESS_CODE", "授权码不正确，请重新输入。")
+    except ApiError:
+        raise
+    except BaseException:
+        # 校验过程意外失败（非密码不匹配）：只释放本次预留，不计入失败也不影响既有计数。
+        throttle.release(attempt)
+        raise
+    try:
+        if needs_rehash(user.access_code_hash):
+            user.access_code_hash = hash_access_code(payload.access_code)
+        now = utcnow()
+        # 顺手清理已过期会话，避免会话表无限增长。
+        db.execute(delete(UserSession).where(UserSession.expires_at <= now))
+        raw_token = new_session_token()
+        session = UserSession(
+            user_id=user.id,
+            token_hash=sha256_hex(raw_token),
+            expires_at=now + timedelta(days=settings.session_days),
+            user_agent=(request.headers.get("user-agent") or "")[:300] or None,
+        )
+        db.add(session)
+        db.commit()
+    except BaseException:
+        try:
+            db.rollback()
+        finally:
+            throttle.release(attempt)
+        raise
+    # 票据级结算：只清除本次成功登录开始之前已经记录的失败，不会抹掉并发失败计数。
+    throttle.record_success(attempt)
     response = JSONResponse(_status(user), headers=NO_STORE)
     response.set_cookie(
         key=settings.session_cookie_name,

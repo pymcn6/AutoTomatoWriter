@@ -6,9 +6,18 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..db import begin_write
 from ..deps import get_db, require_ready_principal
 from ..errors import ApiError
-from ..models import Book, Chapter, Publication, utcnow
+from ..models import (
+    Book,
+    Chapter,
+    Publication,
+    chapter_in_current_plan,
+    plan_is_current,
+    planned_chapter_numbers,
+    utcnow,
+)
 from ..schemas import PublicationRetryRequest, PublishBookRequest
 from ..serializers import publication_detail
 from ..worker import build_publication
@@ -50,12 +59,28 @@ def _pub_or_404(db: Session, publication_id: int) -> Publication:
     return pub
 
 
+def _ensure_chapter_on_current_plan(book: Book, chapter: Chapter) -> None:
+    if not book.plan_approved or not plan_is_current(book):
+        raise ApiError(
+            409,
+            "PLAN_NOT_CURRENT",
+            "作品当前没有有效的已批准规划，旧章节不能发布；请重新启动任务生成当前规划。",
+        )
+    if not chapter_in_current_plan(book, chapter.chapter_number):
+        raise ApiError(
+            409,
+            "CHAPTER_NOT_IN_CURRENT_PLAN",
+            f"第 {chapter.chapter_number} 章不属于当前规划，不能发布。",
+        )
+
+
 @router.post("/chapters/{chapter_id}/publish")
 def publish_chapter(
     chapter_id: int,
     request: Request,
     db: Session = Depends(get_db),
 ) -> JSONResponse:
+    begin_write(db)
     chapter = db.get(Chapter, chapter_id)
     if chapter is None:
         raise ApiError(404, "CHAPTER_NOT_FOUND", "章节不存在或已被删除。")
@@ -64,6 +89,7 @@ def publish_chapter(
         raise ApiError(404, "BOOK_NOT_FOUND", "作品不存在或已被删除。")
     if chapter.status != "completed":
         raise ApiError(409, "CHAPTER_NOT_READY", "章节尚未写完，不能发布。")
+    _ensure_chapter_on_current_plan(book, chapter)
     pub = chapter.publication
     if pub is None:
         new_pub = build_publication(book, chapter, job_id=None)
@@ -100,6 +126,7 @@ def retry_publication(
     payload: PublicationRetryRequest | None = Body(default=None),
     db: Session = Depends(get_db),
 ) -> dict:
+    begin_write(db)
     pub = _pub_or_404(db, publication_id)
     if pub.status == "published":
         raise ApiError(409, "ALREADY_PUBLISHED", "该章节已发布成功，无需重试。")
@@ -115,6 +142,10 @@ def retry_publication(
     chapter = db.get(Chapter, pub.chapter_id)
     if chapter is None or chapter.status != "completed":
         raise ApiError(409, "CHAPTER_NOT_READY", "章节尚未写完，不能发布。")
+    book = db.get(Book, pub.book_id)
+    if book is None or chapter.book_id != book.id:
+        raise ApiError(409, "CHAPTER_NOT_IN_CURRENT_PLAN", "章节所属作品已变化，不能重试发布。")
+    _ensure_chapter_on_current_plan(book, chapter)
     _requeue(pub)
     db.commit()
     db.refresh(pub)
@@ -129,16 +160,33 @@ def publish_book(
     payload: PublishBookRequest | None = Body(default=None),
     db: Session = Depends(get_db),
 ) -> dict:
+    begin_write(db)
     book = db.get(Book, book_id)
     if book is None:
         raise ApiError(404, "BOOK_NOT_FOUND", "作品不存在或已被删除。")
-    ordered = sorted(book.chapters, key=lambda item: item.chapter_number)
+    allowed_numbers = (
+        planned_chapter_numbers(book)
+        if book.plan_approved and plan_is_current(book)
+        else []
+    )
+    allowed_set = set(allowed_numbers)
+    by_number = {
+        chapter.chapter_number: chapter
+        for chapter in book.chapters
+        if chapter.chapter_number in allowed_set
+    }
+    ordered = sorted(by_number.values(), key=lambda item: item.chapter_number)
     if payload is not None and payload.chapter_numbers is not None:
-        by_number = {chapter.chapter_number: chapter for chapter in ordered}
         targets: list[Chapter] = []
         for number in payload.chapter_numbers:
             chapter = by_number.get(number)
             if chapter is None:
+                if any(item.chapter_number == number for item in book.chapters):
+                    raise ApiError(
+                        409,
+                        "CHAPTER_NOT_IN_CURRENT_PLAN",
+                        f"第 {number} 章不属于当前规划，不能发布。",
+                    )
                 raise ApiError(404, "CHAPTER_NOT_FOUND", f"第 {number} 章不存在。")
             if chapter.status != "completed":
                 raise ApiError(409, "CHAPTER_NOT_READY", f"第 {number} 章尚未写完，不能发布。")

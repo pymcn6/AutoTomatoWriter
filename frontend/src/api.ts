@@ -407,6 +407,14 @@ export function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
+/** 请求结果无法确认（网络中断、代理异常页面或成功响应不是 JSON）。 */
+export function isUnknownOutcome(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === "RESULT_UNKNOWN" || error.code === "NETWORK_ERROR")
+  );
+}
+
 export function getErrorMessage(error: unknown, fallback = "操作失败，请稍后重试。"): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error && error.message) return error.message;
@@ -446,8 +454,37 @@ function buildHttpError(status: number, data: unknown): ApiError {
   return new ApiError(status, code, message, extra);
 }
 
+// 只有真正幂等的请求（读取与整体覆盖路由的 PUT）才可以在代理返回 HTML 404 时安全重放。
+const IDEMPOTENT_RETRY_METHODS: ReadonlySet<string> = new Set(["GET", "PUT"]);
+
+function isHtmlContentType(response: Response): boolean {
+  return (response.headers.get("content-type")?.toLowerCase() ?? "").includes("text/html");
+}
+
+function isJsonContentType(response: Response): boolean {
+  return /\bapplication\/(?:[\w.+-]+\+)?json\b/i.test(response.headers.get("content-type") ?? "");
+}
+
+function unknownOutcomeError(status: number, reason: "response" | "network" = "response"): ApiError {
+  const message =
+    reason === "network"
+      ? "网络请求失败，未能收到服务端响应，无法确认本次操作是否已在服务端生效。为避免重复操作，系统不会自动重放非幂等写入；请先刷新页面或重新读取相关数据核对结果，再决定是否重试。"
+      : "结果未知：服务返回了异常响应，无法确认本次操作是否已在服务端生效。为避免重复操作，系统不会自动重放非幂等写入；请先刷新页面或重新读取相关数据核对结果，再决定是否重试。";
+  return new ApiError(status, "RESULT_UNKNOWN", message, { outcome_unknown: true });
+}
+
+function invalidResponseError(status: number): ApiError {
+  return new ApiError(
+    status,
+    "INVALID_RESPONSE",
+    `服务返回了无法识别的响应（HTTP ${status}），无法读取数据。请稍后重试，或检查反向代理是否正确转发并返回 JSON。`,
+  );
+}
+
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = "GET", body, signal, skipAuthEvent = false } = options;
+  const upperMethod = method.toUpperCase();
+  const isWrite = upperMethod !== "GET" && upperMethod !== "HEAD";
   const headers: Record<string, string> = {
     Accept: "application/json",
     "X-Requested-With": "AutoTomatoWriter",
@@ -471,12 +508,13 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   let response: Response;
   try {
     response = await send();
-    // 部分反向代理在空闲或重连后会把写请求返回成 HTML 404。请求没有到应用，退避重放。
+    // 部分反向代理在空闲或重连后会把请求返回成 HTML 404。仅对幂等请求退避重放；
+    // POST/PATCH/DELETE 等写请求绝不自动重放，避免把网络歧义变成重复副作用。
     let proxyRetries = 0;
     while (
-      method !== "GET" &&
+      IDEMPOTENT_RETRY_METHODS.has(upperMethod) &&
       response.status === 404 &&
-      (response.headers.get("content-type")?.toLowerCase() ?? "").includes("text/html") &&
+      isHtmlContentType(response) &&
       proxyRetries < 3
     ) {
       proxyRetries += 1;
@@ -485,26 +523,48 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     }
   } catch (error) {
     if (isAbortError(error)) throw error;
+    if (isWrite) throw unknownOutcomeError(0, "network");
     throw new ApiError(0, "NETWORK_ERROR", "无法连接服务，请确认服务已启动后重试。");
   }
 
   let data: unknown = null;
-  const raw = await response.text();
+  let parsed = false;
+  let raw = "";
+  try {
+    raw = await response.text();
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (isWrite) throw unknownOutcomeError(response.status, "network");
+    throw new ApiError(0, "NETWORK_ERROR", "读取服务响应时网络中断，请确认服务已启动后重试。");
+  }
   if (raw) {
     try {
       data = JSON.parse(raw);
+      parsed = true;
     } catch {
       data = null;
+      parsed = false;
     }
   }
 
   if (!response.ok) {
-    const error = buildHttpError(response.status, data);
+    // 非幂等写遇到任何非 JSON 错误响应（例如代理 HTML 404/502）时，服务端都可能已经提交成功，
+    // 结果未知，绝不自动重放；只有明确的应用 JSON 错误才算确定被拒绝。
+    if (isWrite && upperMethod !== "PUT" && !parsed) {
+      throw unknownOutcomeError(response.status);
+    }
+    const error = buildHttpError(response.status, parsed ? data : null);
     // 番茄上游失效同样返回 401，但它只表示发布渠道未登录，不代表本应用会话失效。
     if (response.status === 401 && error.code === "UNAUTHORIZED" && !skipAuthEvent) {
       window.dispatchEvent(new Event("atw:unauthorized"));
     }
     throw error;
+  }
+
+  // 成功响应必须是 JSON 对象/数组；非 JSON、截断或空响应不能当作 null 继续使用。
+  if (!isJsonContentType(response) || !parsed || data === null || typeof data !== "object") {
+    if (isWrite) throw unknownOutcomeError(response.status);
+    throw invalidResponseError(response.status);
   }
 
   return data as T;
@@ -547,14 +607,14 @@ export const api = {
   startBookJob: (bookId: number) =>
     apiFetch<Job>(`/api/books/${bookId}/jobs`, { method: "POST" }),
   publishChapter: (chapterId: number) =>
-    apiFetch<PublicationSummary>(`/api/chapters/${chapterId}/publish`, { method: "POST" }),
+    apiFetch<Publication>(`/api/chapters/${chapterId}/publish`, { method: "POST" }),
   publishBook: (bookId: number, chapterNumbers?: number[]) =>
-    apiFetch<{ queued: PublicationSummary[] }>(`/api/books/${bookId}/publish`, {
+    apiFetch<{ queued: Publication[] }>(`/api/books/${bookId}/publish`, {
       method: "POST",
       body: chapterNumbers ? { chapter_numbers: chapterNumbers } : {},
     }),
   retryPublication: (publicationId: number, confirmUnknown = false) =>
-    apiFetch<PublicationSummary>(`/api/publications/${publicationId}/retry`, {
+    apiFetch<Publication>(`/api/publications/${publicationId}/retry`, {
       method: "POST",
       body: confirmUnknown ? { confirm_unknown: true } : {},
     }),

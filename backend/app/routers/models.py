@@ -21,9 +21,15 @@ from ..schemas import (
     key_hint,
     normalize_model_input,
 )
-from ..security import SecretBox
 from ..serializers import model_dict, routes_payload
 from ..services.llm import LLMService
+from ..services.model_security import (
+    BoundModelKeyBox,
+    migrate_legacy_model_keys,
+    same_model_destination,
+    upgrade_model_key_row,
+    validate_model_base_url,
+)
 
 logger = logging.getLogger("autotomato.models")
 
@@ -51,7 +57,17 @@ def _model_or_404(db: Session, model_id: int) -> LLMModel:
 
 
 @router.get("/models")
-def list_models(db: Session = Depends(get_db)) -> list[dict]:
+def list_models(
+    settings: Settings = Depends(get_app_settings),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    # M-04：旧版 Fernet 密文在读取时幂等升级为绑定到模型行/目的地的新密文。
+    try:
+        migrate_legacy_model_keys(db, settings)
+    except (RuntimeError, OSError) as exc:
+        # 主密钥暂时不可用不应让模型列表不可读；运行时仍会在解密前拒绝不安全地址。
+        db.rollback()
+        logger.warning("模型 API Key 密文迁移失败：%s", exc.__class__.__name__)
     rows = db.scalars(select(LLMModel).order_by(LLMModel.id.asc())).all()
     return [model_dict(db, row) for row in rows]
 
@@ -66,6 +82,8 @@ def create_model(
         normalized = normalize_model_input(
             payload.provider, payload.base_url, payload.model_name, payload.api_key
         )
+        if normalized["provider"] != "mock":
+            validate_model_base_url(normalized["base_url"])
     except ValueError as exc:
         raise ApiError(400, "INVALID_MODEL_CONFIG", str(exc)) from exc
     row = LLMModel(
@@ -80,14 +98,23 @@ def create_model(
         enabled=payload.enabled,
     )
     plain_key = normalized.get("api_key_plain")
-    if payload.provider != "mock" and plain_key:
-        box = SecretBox(settings.master_key_path)
-        row.api_key_encrypted = box.encrypt(plain_key)
-        row.key_hint = key_hint(plain_key)
-    else:
+    db.add(row)
+    if normalized["provider"] == "mock":
         row.api_key_encrypted = None
         row.key_hint = ""
-    db.add(row)
+    else:
+        if not plain_key:
+            raise ApiError(400, "MODEL_KEY_REQUIRED", "真实模型必须填写 API Key。")
+        # 先 flush 取得模型行 ID，再把它作为 AAD 的一部分绑定密文。
+        db.flush()
+        box = BoundModelKeyBox(settings.master_key_path)
+        row.api_key_encrypted = box.encrypt(
+            plain_key,
+            model_id=row.id,
+            provider=row.provider,
+            base_url=row.base_url,
+        )
+        row.key_hint = key_hint(plain_key)
     db.commit()
     db.refresh(row)
     return JSONResponse(model_dict(db, row), status_code=201)
@@ -115,23 +142,42 @@ def update_model(
         key_input = None
     try:
         normalized = normalize_model_input(provider, base_input, name_input, key_input)
+        if normalized["provider"] != "mock":
+            validate_model_base_url(normalized["base_url"])
     except ValueError as exc:
         raise ApiError(400, "INVALID_MODEL_CONFIG", str(exc)) from exc
+    new_provider = normalized["provider"]
     plain_key = normalized.get("api_key_plain")
-    if provider != "mock":
-        keep_existing = bool(row.api_key_encrypted) and not provider_changed
+    if new_provider != "mock":
+        destination_changed = not same_model_destination(
+            row.provider, row.base_url, new_provider, normalized["base_url"]
+        )
+        keep_existing = bool(row.api_key_encrypted) and not destination_changed
         if not plain_key and not keep_existing:
-            raise ApiError(400, "MODEL_KEY_REQUIRED", "切换为真实模型时必须填写 API Key。")
+            raise ApiError(
+                400,
+                "MODEL_KEY_REQUIRED",
+                "修改模型服务商或 Base URL 后必须重新填写 API Key；"
+                "旧密钥不会发送到新地址，请重新填写 API Key。",
+            )
     row.provider = normalized["provider"]
     row.base_url = normalized["base_url"]
     row.model_name = normalized["model_name"]
-    if provider == "mock":
+    if new_provider == "mock":
         row.api_key_encrypted = None
         row.key_hint = ""
     elif plain_key:
-        box = SecretBox(settings.master_key_path)
-        row.api_key_encrypted = box.encrypt(plain_key)
+        box = BoundModelKeyBox(settings.master_key_path)
+        row.api_key_encrypted = box.encrypt(
+            plain_key,
+            model_id=row.id,
+            provider=row.provider,
+            base_url=row.base_url,
+        )
         row.key_hint = key_hint(plain_key)
+    else:
+        # 目的地未变：保留旧密钥；若仍是旧版 Fernet 密文则顺带升级为绑定密文。
+        upgrade_model_key_row(row, settings)
     for name in _EDITABLE_SCALARS:
         if name in fields and fields[name] is not None:
             setattr(row, name, fields[name])
@@ -196,6 +242,11 @@ async def test_model(
 ) -> dict:
     session_factory = request.app.state.session_factory
     with session_factory() as db:
+        try:
+            migrate_legacy_model_keys(db, request.app.state.settings)
+        except (RuntimeError, OSError) as exc:
+            db.rollback()
+            logger.warning("模型 API Key 密文迁移失败：%s", exc.__class__.__name__)
         row = db.get(LLMModel, model_id)
         if row is None:
             raise ApiError(404, "MODEL_NOT_FOUND", "模型不存在或已被删除。")

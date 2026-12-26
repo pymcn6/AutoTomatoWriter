@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowClockwise,
   Check,
@@ -10,6 +10,7 @@ import {
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type RulesContent,
   type RulesMeta,
   type RulesRefreshResult,
@@ -67,6 +68,10 @@ export default function RulesPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshResult, setRefreshResult] = useState<RulesRefreshResult | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshUnknown, setRefreshUnknown] = useState(false);
+  const metaSeqRef = useRef(0);
+  const jsonSeqRef = useRef(0);
+  const jsonAbortRef = useRef<AbortController | null>(null);
 
   const [jsonOpen, setJsonOpen] = useState(false);
   const [rulesContent, setRulesContent] = useState<RulesContent | null>(null);
@@ -76,17 +81,18 @@ export default function RulesPage() {
 
   const loadMeta = useCallback(
     async ({ signal, silent = false }: { signal?: AbortSignal; silent?: boolean } = {}) => {
+      const seq = ++metaSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const data = await api.getRules(signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== metaSeqRef.current) return;
         setMeta(data);
         setError(null);
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== metaSeqRef.current) return;
         setError(getErrorMessage(err, "未能读取规则信息，请稍后重试。"));
       } finally {
-        if (!signal?.aborted && !silent) setLoading(false);
+        if (!signal?.aborted && seq === metaSeqRef.current && !silent) setLoading(false);
       }
     },
     [],
@@ -95,7 +101,12 @@ export default function RulesPage() {
   useEffect(() => {
     const controller = new AbortController();
     void loadMeta({ signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      metaSeqRef.current += 1;
+      jsonAbortRef.current?.abort();
+      jsonSeqRef.current += 1;
+    };
   }, [loadMeta, reloadKey]);
 
   const jsonText = useMemo(
@@ -108,6 +119,7 @@ export default function RulesPage() {
     setRefreshing(true);
     setRefreshResult(null);
     setRefreshError(null);
+    setRefreshUnknown(false);
     try {
       const result = await api.refreshRules();
       setRefreshResult(result);
@@ -119,8 +131,9 @@ export default function RulesPage() {
       }
       await loadMeta({ silent: true });
     } catch (err) {
-      const message = getErrorMessage(err, "规则检查请求失败，请稍后重试；当前生效规则不受影响。");
+      const message = getErrorMessage(err, "规则检查请求未完成，请稍后重试。");
       setRefreshError(message);
+      setRefreshUnknown(isUnknownOutcome(err));
       toast.error(message);
       await loadMeta({ silent: true });
     } finally {
@@ -129,16 +142,25 @@ export default function RulesPage() {
   };
 
   const fetchRulesContent = useCallback(async () => {
+    jsonAbortRef.current?.abort();
+    const controller = new AbortController();
+    jsonAbortRef.current = controller;
+    const seq = ++jsonSeqRef.current;
     setJsonLoading(true);
     setJsonError(null);
     setCopyState("idle");
     try {
-      const data = await api.getRulesContent();
+      const data = await api.getRulesContent(controller.signal);
+      if (controller.signal.aborted || seq !== jsonSeqRef.current) return;
       setRulesContent(data);
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted || seq !== jsonSeqRef.current) return;
       setJsonError(getErrorMessage(err, "未能读取当前规则 JSON，请稍后重试。"));
     } finally {
-      setJsonLoading(false);
+      if (jsonAbortRef.current === controller) {
+        jsonAbortRef.current = null;
+        setJsonLoading(false);
+      }
     }
   }, []);
 
@@ -245,9 +267,13 @@ export default function RulesPage() {
       ) : null}
 
       {refreshError ? (
-        <Alert tone="danger" title="规则检查请求失败">
+        <Alert tone="danger" title={refreshUnknown ? "规则检查结果未确认" : "规则检查请求未完成"}>
           <p>{refreshError}</p>
-          <p className="alert-note">服务端当前生效的规则没有变化，可以稍后再次点击「检查更新」。</p>
+          <p className="alert-note">
+            {refreshUnknown
+              ? "网络或服务异常时无法确认检查是否已在服务端完成。请先点击「重新加载」查看最新规则版本与检查结果，再决定是否重试。"
+              : "本次请求没有成功完成。请先点击「重新加载」核对当前规则版本与检查状态，再决定是否重试。"}
+          </p>
         </Alert>
       ) : null}
 

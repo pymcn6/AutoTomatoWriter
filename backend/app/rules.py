@@ -20,6 +20,14 @@ from .models import RuleVersion, utcnow
 logger = logging.getLogger("autotomato.rules")
 
 _PATH_RE = re.compile(r"^/api/author/[A-Za-z0-9_./-]+$")
+# 番茄创建页当前使用这两个只读列表接口；它们不在旧的 /api/author 命名空间下。
+# 只放行精确路径，不接受任意 /app 路径，避免扩大规则可触达的接口范围。
+_EXTRA_ALLOWED_PATHS = frozenset(
+    {
+        "/app/book/category_list/v0/",
+        "/app/book/label_list/v0/",
+    }
+)
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 _WIRE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
@@ -44,8 +52,9 @@ class RouteRule(BaseModel):
     @field_validator("path")
     @classmethod
     def check_path(cls, value: str) -> str:
-        if not _PATH_RE.fullmatch(value) or ".." in value or "//" in value:
-            raise ValueError("接口路径必须位于 /api/author/ 下且不包含路径穿越")
+        allowed = _PATH_RE.fullmatch(value) is not None or value in _EXTRA_ALLOWED_PATHS
+        if not allowed or ".." in value or "//" in value:
+            raise ValueError("接口路径不在允许的番茄接口范围内，或包含路径穿越")
         return value
 
     @field_validator("query")
@@ -230,6 +239,36 @@ class RuleService:
     def bootstrap(self, db: Session) -> RuleVersion:
         active = db.scalar(select(RuleVersion).where(RuleVersion.is_active.is_(True)))
         if active is not None:
+            bundled_raw = self.settings.bundled_rules_path.read_text(encoding="utf-8")
+            bundled = load_rules_text(bundled_raw)
+            active_rules = load_rules_text(active.raw_text)
+            if bundled.revision > active_rules.revision:
+                # 应用升级时自带的只读路由修复必须能替换旧数据库中的活动规则；
+                # 否则 bootstrap 会永久沿用旧版本，直到管理员手动上传规则。
+                with self._lock:
+                    db.execute(
+                        RuleVersion.__table__.update()
+                        .where(RuleVersion.is_active.is_(True))
+                        .values(is_active=False)
+                    )
+                    installed = RuleVersion(
+                        revision=bundled.revision,
+                        raw_text=bundled_raw,
+                        content_sha256=hashlib.sha256(bundled_raw.encode("utf-8")).hexdigest(),
+                        source="bundled",
+                        is_active=True,
+                    )
+                    db.add(installed)
+                    db.commit()
+                    db.refresh(installed)
+                    self._cache_version_id = None
+                    self._cache_rules = None
+                logger.info(
+                    "已更新内置番茄规则 revision=%s -> %s",
+                    active_rules.revision,
+                    bundled.revision,
+                )
+                return installed
             return active
         raw = self.settings.bundled_rules_path.read_text(encoding="utf-8")
         rules = load_rules_text(raw)

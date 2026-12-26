@@ -16,6 +16,7 @@ import {
   api,
   getErrorMessage,
   isAbortError,
+  isUnknownOutcome,
   type LLMModel,
   type ModelWritePayload,
   type Provider,
@@ -131,18 +132,26 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitUnknown, setSubmitUnknown] = useState(false);
   const savingRef = useRef(false);
 
   const context = {
     isEdit,
     hasKey: Boolean(model?.has_key),
     initialProvider: model?.provider,
+    initialBaseUrl: model?.base_url,
   };
   const errors: ModelFormErrors = validateModelForm(form, context);
   const preset = PROVIDER_PRESETS[form.provider];
   const isMock = form.provider === "mock";
   const providerChanged = Boolean(isEdit && model && model.provider !== form.provider);
-  const keyRequired = !isMock && (!isEdit || providerChanged || !model?.has_key);
+  const baseUrlChanged = Boolean(
+    isEdit &&
+      model &&
+      model.base_url.trim().replace(/\/+$/, "") !== form.base_url.trim().replace(/\/+$/, ""),
+  );
+  const destinationChanged = providerChanged || baseUrlChanged;
+  const keyRequired = !isMock && (!isEdit || destinationChanged || !model?.has_key);
 
   const requestClose = () => {
     if (savingRef.current) return;
@@ -205,6 +214,7 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
     savingRef.current = true;
     setSaving(true);
     setSubmitError(null);
+    setSubmitUnknown(false);
     try {
       const payload: ModelWritePayload = buildModelPayload(form);
       const saved =
@@ -218,17 +228,18 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
       savingRef.current = false;
       setSaving(false);
       setSubmitError(getErrorMessage(err, "保存模型失败，请稍后重试。"));
+      setSubmitUnknown(isUnknownOutcome(err));
     }
   };
 
   const apiKeyHint = isMock
     ? "模拟模型不调用外部接口，不需要填写 API Key。"
-    : isEdit && !providerChanged
+    : isEdit && !destinationChanged
       ? model?.has_key
         ? `已保存密钥${model.key_hint ? `（${model.key_hint}）` : ""}。留空表示继续使用；填写新值将替换旧密钥。`
         : "当前模型尚未保存密钥，请填写 API Key。"
-      : providerChanged
-        ? "切换服务商后不会沿用旧密钥，请填写新的 API Key。"
+      : destinationChanged
+        ? "修改服务商或接口地址后不会沿用旧密钥，请重新填写 API Key。"
         : "仅提交到服务端加密保存，页面不会回显已保存的密钥。";
 
   return (
@@ -238,7 +249,7 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
       title={isEdit ? "编辑模型" : "添加模型"}
       description={
         isEdit
-          ? "更新模型配置。留空 API Key 时继续使用服务端已保存的密钥。"
+          ? "更新模型配置。未改动服务商与接口地址时，可留空 API Key 继续使用服务端已保存的密钥。"
           : "填写接口信息与生成参数，保存后还需要在「角色路由」中分配角色。"
       }
       size="lg"
@@ -261,8 +272,11 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
     >
       <form id="model-editor-form" className="form-stack dialog-form" onSubmit={handleSubmit} noValidate autoComplete="off">
         {submitError ? (
-          <Alert tone="danger" title="未能保存模型">
-            {submitError}
+          <Alert tone="danger" title={submitUnknown ? "模型保存结果未确认" : "未能保存模型"}>
+            <p>{submitError}</p>
+            {submitUnknown ? (
+              <p className="alert-note">请先关闭本窗口并刷新模型列表，核对模型是否已经创建或更新，再决定是否重试；不要重复提交。</p>
+            ) : null}
           </Alert>
         ) : null}
 
@@ -303,8 +317,8 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
               isMock
                 ? "模拟模型不调用外部接口，接口地址固定为 mock://local。"
                 : form.provider === "custom"
-                  ? "填写兼容 OpenAI Chat Completions 协议的接口基础地址。"
-                  : "已按服务商自动填入，可按实际网关地址调整。"
+                  ? "填写兼容 OpenAI Chat Completions 协议的接口基础地址，最多 500 个字符。非本机地址必须使用 https://；仅 localhost、127.0.0.1、::1 可使用 http://。"
+                  : "已按服务商自动填入，可按实际网关地址调整，最多 500 个字符；非本机地址必须使用 https://。"
             }
             error={fieldError("base_url")}
           >
@@ -312,6 +326,7 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
               {...fieldProps("base_url")}
               type="url"
               inputMode="url"
+              maxLength={500}
               value={form.base_url}
               placeholder={preset.baseUrlPlaceholder}
               disabled={isMock}
@@ -349,7 +364,15 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
                 type="password"
                 value={form.api_key}
                 maxLength={4000}
-                placeholder={isMock ? "模拟模型无需填写" : isEdit && !model?.has_key ? "请输入 API Key" : "留空则保持不变"}
+                placeholder={
+                  isMock
+                    ? "模拟模型无需填写"
+                    : isEdit && !model?.has_key
+                      ? "请输入 API Key"
+                      : destinationChanged
+                        ? "请重新填写 API Key"
+                        : "留空则保持不变"
+                }
                 disabled={isMock}
                 autoComplete="new-password"
                 spellCheck={false}
@@ -468,6 +491,7 @@ export default function ModelsPage() {
   const [testResults, setTestResults] = useState<Record<number, TestResult>>({});
   const [routeMessage, setRouteMessage] = useState<{ tone: "success" | "danger"; message: string } | null>(null);
   const routesDirtyRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   const applyRoutesDirty = useCallback((dirty: boolean) => {
     routesDirtyRef.current = dirty;
@@ -484,13 +508,14 @@ export default function ModelsPage() {
       preserveDraft?: boolean;
       silent?: boolean;
     } = {}) => {
+      const seq = ++requestSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const [modelList, routeData] = await Promise.all([
           api.getModels(signal),
           api.getRoutes(signal),
         ]);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== requestSeqRef.current) return;
         const list = Array.isArray(modelList) ? modelList : [];
         const nextRoles =
           Array.isArray(routeData.roles) && routeData.roles.length > 0
@@ -505,10 +530,10 @@ export default function ModelsPage() {
         if (!preserveDraft) applyRoutesDirty(false);
         setError(null);
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) return;
+        if (isAbortError(err) || signal?.aborted || seq !== requestSeqRef.current) return;
         setError(getErrorMessage(err, "未能加载模型与路由配置，请稍后重试。"));
       } finally {
-        if (!signal?.aborted && !silent) setLoading(false);
+        if (!signal?.aborted && seq === requestSeqRef.current) setLoading(false);
       }
     },
     [applyRoutesDirty],
@@ -517,7 +542,11 @@ export default function ModelsPage() {
   useEffect(() => {
     const controller = new AbortController();
     void loadAll({ signal: controller.signal });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 卸载或重新加载后，旧请求（含撤销路由时的读取）不得覆盖新的模型/路由状态。
+      requestSeqRef.current += 1;
+    };
   }, [loadAll, reloadKey]);
 
   const roleSet = new Set(roles);
@@ -536,6 +565,12 @@ export default function ModelsPage() {
 
   const addModelToRoute = (role: string, modelId: number) => {
     if (!Number.isInteger(modelId) || modelId <= 0) return;
+    const current = routes[role] ?? [];
+    if (current.includes(modelId)) return;
+    if (current.length >= 50) {
+      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型，请先移除不用的模型。" });
+      return;
+    }
     setRoutes((previous) => {
       const list = previous[role] ?? [];
       if (list.includes(modelId)) return previous;
@@ -565,8 +600,13 @@ export default function ModelsPage() {
 
   const handleSaveRoutes = async () => {
     if (anyBusy) return;
+    if (orderedRoles.some((role) => (routes[role] ?? []).length > 50)) {
+      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型，请先移除不用的模型。" });
+      return;
+    }
     setBusyKey("routes");
     setRouteMessage(null);
+    requestSeqRef.current += 1;
     try {
       const payload: Record<string, number[]> = {};
       for (const role of orderedRoles) payload[role] = routes[role] ?? [];
@@ -584,6 +624,7 @@ export default function ModelsPage() {
       applyRoutesDirty(false);
       setRouteMessage({ tone: "success", message: "路由已保存，新的模型顺序已经生效。" });
       toast.success("模型路由已保存。");
+      await loadAll({ silent: true });
     } catch (err) {
       const message = getErrorMessage(err, "保存模型路由失败，请稍后重试。");
       setRouteMessage({ tone: "danger", message });
@@ -597,17 +638,21 @@ export default function ModelsPage() {
     if (anyBusy) return;
     setBusyKey("route-reset");
     setRouteMessage(null);
+    const seq = ++requestSeqRef.current;
     try {
       const data = await api.getRoutes();
+      if (seq !== requestSeqRef.current) return;
       const serverRoles = Array.isArray(data.roles) && data.roles.length > 0 ? data.roles : orderedRoles;
       setRoutes(normalizeRoutes(data.routes, models, serverRoles));
       applyRoutesDirty(false);
       toast.info("已撤销未保存的路由更改。");
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       const message = getErrorMessage(err, "未能读取服务端路由，请稍后重试。");
       setRouteMessage({ tone: "danger", message });
       toast.error(message);
     } finally {
+      if (seq === requestSeqRef.current) setLoading(false);
       setBusyKey(null);
     }
   };

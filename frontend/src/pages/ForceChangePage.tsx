@@ -1,23 +1,26 @@
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { PenNib, SignOut } from "@phosphor-icons/react";
 import { getErrorMessage } from "../api";
 import { useAuth } from "../AuthContext";
 import ChangeCodeForm from "../ChangeCodeForm";
 import { Alert, Button, useToast } from "../ui";
+import { resolveSafeRedirect } from "../utils";
 
 export default function ForceChangePage() {
   const { mustChangeCode, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
+  const redirectTarget = resolveSafeRedirect((location.state as { from?: unknown } | null)?.from, "/");
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
-  if (!mustChangeCode) return <Navigate to="/" replace />;
+  if (!mustChangeCode) return <Navigate to={redirectTarget} replace />;
 
   const handleSuccess = () => {
     toast.success("授权码已更新，可以开始创作了。");
-    navigate("/", { replace: true });
+    navigate(redirectTarget, { replace: true });
   };
 
   const handleLogout = async () => {
@@ -27,7 +30,7 @@ export default function ForceChangePage() {
       await logout();
       navigate("/login", { replace: true });
     } catch (error) {
-      setLogoutError(getErrorMessage(error, "退出登录失败，请稍后重试。"));
+      setLogoutError(getErrorMessage(error, "退出登录未完成或结果未知，请核对当前登录状态。"));
     } finally {
       setSigningOut(false);
     }
@@ -54,7 +57,12 @@ export default function ForceChangePage() {
             首次启动的授权码见服务端日志或 <code>data/initial-access-code.txt</code>。
           </Alert>
 
-          {logoutError ? <Alert tone="danger" title="未能退出登录">{logoutError}</Alert> : null}
+          {logoutError ? (
+            <Alert tone="danger" title="退出登录未确认完成">
+              <p>{logoutError}</p>
+              <p className="alert-note">请先刷新页面核对当前登录状态，再决定是否重试退出。</p>
+            </Alert>
+          ) : null}
 
           <ChangeCodeForm onSuccess={handleSuccess} submitLabel="更新授权码并进入写作台" />
 

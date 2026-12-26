@@ -149,7 +149,7 @@ export default function SettingsPage() {
       toast.success("已退出当前会话。");
       navigate("/login", { replace: true });
     } catch (err) {
-      const message = getErrorMessage(err, "退出登录失败，请稍后重试。");
+      const message = getErrorMessage(err, "退出登录未完成或结果未知，请核对当前登录状态。");
       setLogoutError(message);
       toast.error(message);
     } finally {
@@ -340,8 +340,11 @@ export default function SettingsPage() {
       >
         <div className="dialog-stack">
           {logoutError ? (
-            <Alert tone="danger" title="未能退出登录">
-              <p>{logoutError} 当前会话仍然有效，可以稍后重试。</p>
+            <Alert tone="danger" title="退出登录未确认完成">
+              <p>{logoutError}</p>
+              <p className="alert-note">
+                请以服务端最新登录状态为准：刷新页面查看是否仍在写作台；如未退出，可稍后重试。若无法确认，请不要在共享设备上直接离开。
+              </p>
             </Alert>
           ) : null}
           <p className="dialog-explain">
