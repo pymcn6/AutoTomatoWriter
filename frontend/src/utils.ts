@@ -6,11 +6,14 @@ import type {
   BookWritePayload,
   ChapterSummary,
   JobStatus,
+  ModelThinkingEffort,
   ModelWritePayload,
   Provider,
   PublicationStatus,
   RoleKey,
+  RouteThinkingEffort,
   SignPattern,
+  ThinkingEffort,
 } from "./api";
 
 /* -------------------------------------------------------------------------- */
@@ -187,6 +190,37 @@ export const PROVIDER_LABELS: Record<Provider, string> = {
 
 export const providerLabel = (provider: Provider | string | null | undefined) =>
   (provider && PROVIDER_LABELS[provider as Provider]) || provider || "未知服务";
+
+export const THINKING_EFFORT_LABELS: Record<ModelThinkingEffort | RouteThinkingEffort, string> = {
+  phase: "按阶段自动",
+  inherit: "跟随模型设置",
+  off: "关闭",
+  low: "低",
+  medium: "中",
+  high: "高",
+  max: "最大",
+};
+
+export const thinkingEffortLabel = (effort: string | null | undefined): string =>
+  (effort && THINKING_EFFORT_LABELS[effort as ModelThinkingEffort]) || effort || "按阶段自动";
+
+export const EXPLICIT_THINKING_OPTIONS: ReadonlyArray<{ value: ThinkingEffort; label: string }> = [
+  { value: "off", label: "关闭思考" },
+  { value: "low", label: "低思考" },
+  { value: "medium", label: "中思考" },
+  { value: "high", label: "高思考" },
+  { value: "max", label: "最大思考" },
+];
+
+export const MODEL_THINKING_OPTIONS: ReadonlyArray<{ value: ModelThinkingEffort; label: string }> = [
+  { value: "phase", label: "按阶段自动（默认）" },
+  ...EXPLICIT_THINKING_OPTIONS,
+];
+
+export const ROUTE_THINKING_OPTIONS: ReadonlyArray<{ value: RouteThinkingEffort; label: string }> = [
+  { value: "inherit", label: "跟随模型设置" },
+  ...EXPLICIT_THINKING_OPTIONS,
+];
 
 export interface ProviderPreset {
   label: string;
@@ -643,6 +677,7 @@ export interface ModelFormState {
   max_output_tokens: string;
   temperature: string;
   timeout_seconds: string;
+  thinking_effort: ModelThinkingEffort;
   enabled: boolean;
 }
 
@@ -656,6 +691,7 @@ export const DEFAULT_MODEL_FORM: ModelFormState = {
   max_output_tokens: "4096",
   temperature: "0.7",
   timeout_seconds: "120",
+  thinking_effort: "phase",
   enabled: true,
 };
 
@@ -757,6 +793,7 @@ export function buildModelPayload(form: ModelFormState): ModelWritePayload {
     max_output_tokens: Number(form.max_output_tokens),
     temperature: Number(form.temperature),
     timeout_seconds: Number(form.timeout_seconds),
+    thinking_effort: form.thinking_effort,
     enabled: form.enabled,
   };
   const key = form.api_key.trim();

@@ -46,11 +46,11 @@ Publication 状态：`queued|publishing|published|failed|needs_attention|cancell
 
 ## 模型与路由
 
-模型字段：`id,name,provider,base_url,model_name,key_hint,has_key,context_window,max_output_tokens,temperature,timeout_seconds,enabled,roles,created_at,updated_at`。`provider` 支持 `openai|deepseek|openrouter|siliconflow|custom|mock`。API Key 只进不出。
+模型字段：`id,name,provider,base_url,model_name,key_hint,has_key,context_window,max_output_tokens,temperature,timeout_seconds,thinking_effort,enabled,roles,created_at,updated_at`。`provider` 支持 `openai|deepseek|openrouter|siliconflow|custom|mock`。`thinking_effort` 的模型默认挡位是 `phase|off|low|medium|high|max`：`phase` 沿用内置分阶段策略，`off` 关闭思考，其余显式挡位随支持该参数的接口发送。API Key 只进不出。
 
-- `GET /api/models` → Model 数组。`POST /api/models`（201）与 `PATCH /api/models/{id}` 写字段：`name,provider,base_url,model_name,api_key,context_window,max_output_tokens,temperature,timeout_seconds,enabled`。`api_key` 为空或省略时编辑不改旧 Key；`mock` 不要求 Key。`DELETE /api/models/{id}` → `{"ok":true}`，同时清理路由。
-- `GET /api/routes` → `{"roles":["planner","writer","repair","summary","calendar"],"routes":{"planner":[模型 id 按优先级],...}}`。
-- `PUT /api/routes` 请求同结构（只传 `routes` 即可）→ 返回保存后的结构。只允许启用中的模型，角色未知或模型不存在返回 400。
+- `GET /api/models` → Model 数组。`POST /api/models`（201）与 `PATCH /api/models/{id}` 写字段：`name,provider,base_url,model_name,api_key,context_window,max_output_tokens,temperature,timeout_seconds,thinking_effort,enabled`；`thinking_effort` 新建时默认 `phase`。`api_key` 为空或省略时编辑不改旧 Key；`mock` 不要求 Key。`DELETE /api/models/{id}` → `{"ok":true}`，同时清理路由。
+- `GET /api/routes` → `{"roles":["planner","writer","repair","summary","calendar"],"routes":{"planner":[模型 id 按优先级去重],...},"route_entries":{"planner":[{"model_id":1,"thinking_effort":"inherit"}],...}}`。`routes` 保留给旧客户端；`route_entries` 是完整路由，同一模型可出现多次，每项挡位是 `inherit|off|low|medium|high|max`。`inherit` 动态跟随模型默认值，显式挡位只覆盖该调用条目。
+- `PUT /api/routes` 请求 `routes` 的每个角色可提交整数模型 ID（等价于 `inherit`，兼容旧客户端）或 `{"model_id":int,"thinking_effort":"inherit|off|low|medium|high|max"}`，返回与 GET 相同的完整结构。同一模型 + 同一挡位在同一角色内去重；模型 + 不同挡位可并存。只允许启用中的模型；角色未知、模型不存在或停用返回 400，非法挡位返回 422。
 - `POST /api/models/{id}/test` 可选请求 `{prompt?: string}` → `{"ok":true,"text":"...","latency_ms":123,"model_name":"..."}`；失败返回 502 `MODEL_TEST_FAILED` 和可读信息。
 
 ## 番茄账号与规则
@@ -67,7 +67,7 @@ Publication 状态：`queued|publishing|published|failed|needs_attention|cancell
 ## worker 行为
 
 - 启动时 `init_db`，首次创建管理员并生成随机初始授权码，打印到日志并写 `data_dir/initial-access-code.txt`（仅首次、仅该文件，不写日志以外的位置）。改密成功后删除该文件。管理员唯一。
-- 后台循环：领取 queued job → 必要时规划 → `waiting_approval` 或继续 → 逐章调用角色路由生成/修复至超过最低字数 → 保存/验证 → 汇总 → 若 `auto_publish=true` 调用发布 → 完成。章节检查点、失败原因和事件写数据库；重启可续跑，不重复已完成章节。发布前需要时可自动建番茄书：无 `fanqie_book_id` 时用书的平台字段调用 `create_book` 并保存 id；字段不足则失败并给出明确原因。发布成功后保存 `fanqie_item_id`，重试不得重复建章或重复发布已成功项。
+- 后台循环：领取 queued job → 必要时规划 → `waiting_approval` 或继续 → 逐章调用角色路由生成/修复至超过最低字数 → 保存/验证 → 汇总 → 若 `auto_publish=true` 调用发布 → 完成。每个角色按 `route_entries` 顺序尝试全部候选（同模型的不同挡位分别算候选），某条失败后继续下一条。模型默认或条目显式指定的非 `phase` 挡位覆盖内置分阶段策略。章节检查点、失败原因和事件写数据库；重启可续跑，不重复已完成章节。发布前需要时可自动建番茄书：无 `fanqie_book_id` 时用书的平台字段调用 `create_book` 并保存 id；字段不足则失败并给出明确原因。发布成功后保存 `fanqie_item_id`，重试不得重复建章或重复发布已成功项。
 - 暂停/取消在步骤之间检查；取消后保留已生成内容。`needs_attention` 时停止该发布，不自动重试。网络临时故障按有限次数退避重试；读接口可重试，发布请求结果不明不能重试。
 - 规则刷新循环：若 `rule_refresh_hours > 0`，启动后先检查一次，再按间隔检查；手动刷新走同一服务。`worker_enabled=false` 时不启动循环。
 - 单进程 SQLite。设置 busy timeout/WAL，短事务，外部请求期间不持有长事务。

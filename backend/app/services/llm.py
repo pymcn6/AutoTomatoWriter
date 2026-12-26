@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
+from ..constants import THINKING_INHERIT, THINKING_PHASE
 from ..errors import ServiceError
 from ..models import LLMModel, RoleRoute
 from ..security import SecretBox
@@ -29,6 +30,14 @@ class LLMResult:
     reasoning_tokens: int = 0
 
 
+@dataclass(frozen=True)
+class RoutedModel:
+    """角色路由中的一次候选调用：模型以及解析后的思考挡位。"""
+
+    model: LLMModel
+    thinking_effort: str
+
+
 def resolve_models_for_role(session: Session, role: str) -> list[LLMModel]:
     stmt = (
         select(LLMModel)
@@ -37,6 +46,24 @@ def resolve_models_for_role(session: Session, role: str) -> list[LLMModel]:
         .order_by(RoleRoute.priority.asc(), LLMModel.id.asc())
     )
     return list(session.scalars(stmt).unique().all())
+
+
+def resolve_route_candidates(session: Session, role: str) -> list[RoutedModel]:
+    """按优先级返回角色的全部候选；同一模型的不同挡位各自保留。"""
+    stmt = (
+        select(LLMModel, RoleRoute.thinking_effort)
+        .join(RoleRoute, RoleRoute.model_id == LLMModel.id)
+        .where(RoleRoute.role == role, LLMModel.enabled.is_(True))
+        .order_by(RoleRoute.priority.asc(), RoleRoute.id.asc())
+    )
+    candidates: list[RoutedModel] = []
+    for model, override in session.execute(stmt).all():
+        if override and override != THINKING_INHERIT:
+            effective = override
+        else:
+            effective = model.thinking_effort or THINKING_PHASE
+        candidates.append(RoutedModel(model=model, thinking_effort=effective))
+    return candidates
 
 
 def resolve_model_for_role(session: Session, role: str) -> LLMModel:
@@ -143,13 +170,20 @@ class LLMService:
         mock_context: dict[str, Any] | None = None,
         max_tokens: int | None = None,
     ) -> LLMResult:
-        model = resolve_model_for_role(session, role)
+        candidates = resolve_route_candidates(session, role)
+        if not candidates:
+            raise ServiceError(
+                "MODEL_NOT_CONFIGURED",
+                f"角色「{role}」尚未分配可用模型，请先在「模型路由」中配置。",
+            )
+        candidate = candidates[0]
         return await self.complete_with_model(
-            model,
+            candidate.model,
             messages,
             mock_kind=mock_kind,
             mock_context=mock_context,
             max_tokens=max_tokens,
+            thinking_effort=candidate.thinking_effort,
         )
 
     async def complete_with_model(
@@ -163,8 +197,14 @@ class LLMService:
         json_mode: bool = True,
         thinking: bool | None = None,
         reasoning_effort: str | None = None,
+        thinking_effort: str | None = None,
     ) -> LLMResult:
-        """调用指定模型；DeepSeek 的思考开关/强度仅在该供应商下附加。"""
+        """调用指定模型，并把路由或模型配置的思考挡位转换为请求参数。
+
+        低层调用方仍可显式传 thinking / reasoning_effort；未传时使用模型默认挡位。
+        phase 保持内置分阶段策略，off 关闭思考，其余值作为 reasoning_effort 发送。
+        不支持这些可选字段的网关会由 _post_with_compat 在 400 时自动降级。
+        """
         if model.provider == "mock":
             return LLMResult(
                 text=mock_content(mock_kind, mock_context),
@@ -172,6 +212,20 @@ class LLMService:
                 model_name=model.model_name,
                 provider=model.provider,
             )
+        if thinking is None and reasoning_effort is None and thinking_effort is None:
+            thinking_effort = getattr(model, "thinking_effort", THINKING_PHASE)
+        explicit_gear = (
+            thinking_effort
+            if thinking_effort not in (None, THINKING_PHASE, THINKING_INHERIT)
+            else None
+        )
+        # 显式挡位优先于阶段策略；phase / inherit 本身不附加任何新字段。
+        if explicit_gear == "off":
+            thinking = False
+            reasoning_effort = None
+        elif explicit_gear in {"low", "medium", "high", "max"}:
+            thinking = True
+            reasoning_effort = explicit_gear
         # M-04：先校验地址策略并构造实际请求 URL，再解密 API Key；
         # 任何不安全地址都不会触发旧密钥解密或外发。
         url = chat_completions_url(model.base_url or "")
@@ -200,7 +254,17 @@ class LLMService:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if model.provider == "deepseek":
+        if explicit_gear:
+            # 显式挡位：DeepSeek/自定义网关用 thinking 开关，其余 OpenAI 兼容接口用
+            # reasoning_effort；custom 同时携带两种形式，网关拒绝其一时由兼容回退处理。
+            if model.provider in {"deepseek", "custom"}:
+                payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
+            elif thinking is False and model.provider != "deepseek":
+                payload["reasoning_effort"] = "none"
+        elif model.provider == "deepseek":
+            # “按阶段自动”沿用旧行为：这些可选字段只发给 DeepSeek 官方接口。
             if thinking is not None:
                 payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
             if reasoning_effort:
@@ -300,27 +364,50 @@ class LLMService:
         headers: dict[str, str],
         payload: dict[str, Any],
     ) -> httpx.Response:
-        """Some OpenAI-compatible gateways lack newer optional request fields."""
+        """Some OpenAI-compatible gateways lack newer optional request fields.
 
-        response = await client.post(url, headers=headers, json=payload)
-        if response.status_code != 400:
-            return response
-        detail = _error_message(response).lower()
-        changed = False
-        if "response_format" in detail or "json_object" in detail:
-            payload.pop("response_format", None)
-            changed = True
-        if "max_tokens" in detail and ("max_completion_tokens" in detail or "unsupported" in detail):
-            payload["max_completion_tokens"] = payload.pop("max_tokens", None)
-            if payload["max_completion_tokens"] is None:
-                payload.pop("max_completion_tokens", None)
-            changed = True
-        if "thinking" in detail and "thinking" in payload:
-            payload.pop("thinking", None)
-            changed = True
-        if "reasoning_effort" in detail and "reasoning_effort" in payload:
-            payload.pop("reasoning_effort", None)
-            changed = True
-        if changed:
-            return await client.post(url, headers=headers, json=payload)
-        return response
+        400 的详情可能一边指出不支持的字段，一边列出推荐使用的替代字段，因此不能
+        仅凭两个字段名都出现就把它们一起删除。对思考字段逐项尝试：先尝试只去掉
+        一个并保留另一个，全部单字段方案仍被拒绝时才尝试两者都去掉。
+        """
+
+        gear_fields = ("thinking", "reasoning_effort")
+        pending = [dict(payload)]
+        attempted = {tuple(key for key in gear_fields if key in payload)}
+        last_response: httpx.Response | None = None
+        while pending:
+            candidate = pending.pop(0)
+            while True:
+                response = await client.post(url, headers=headers, json=candidate)
+                if response.status_code != 400:
+                    return response
+                detail = _error_message(response).lower()
+                changed = False
+                if (
+                    "response_format" in detail or "json_object" in detail
+                ) and "response_format" in candidate:
+                    candidate.pop("response_format", None)
+                    changed = True
+                if (
+                    "max_tokens" in candidate
+                    and "max_tokens" in detail
+                    and ("max_completion_tokens" in detail or "unsupported" in detail)
+                ):
+                    candidate["max_completion_tokens"] = candidate.pop("max_tokens", None)
+                    if candidate["max_completion_tokens"] is None:
+                        candidate.pop("max_completion_tokens", None)
+                    changed = True
+                if not changed:
+                    break
+            last_response = response
+            for key in gear_fields:
+                if key not in candidate or key not in detail:
+                    continue
+                without = dict(candidate)
+                without.pop(key)
+                signature = tuple(item for item in gear_fields if item in without)
+                if signature not in attempted:
+                    attempted.add(signature)
+                    pending.append(without)
+        assert last_response is not None
+        return last_response

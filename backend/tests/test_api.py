@@ -1000,6 +1000,13 @@ def test_model_secret_storage_updates_and_routes(
     assert client.get("/api/routes").json() == {
         "roles": ["planner", "writer", "repair", "summary", "calendar"],
         "routes": {"planner": [], "writer": [], "repair": [], "summary": [], "calendar": []},
+        "route_entries": {
+            "planner": [],
+            "writer": [],
+            "repair": [],
+            "summary": [],
+            "calendar": [],
+        },
     }
 
     mock_response = client.post(

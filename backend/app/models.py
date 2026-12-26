@@ -178,6 +178,10 @@ class LLMModel(Base):
     max_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=4096)
     temperature: Mapped[float] = mapped_column(Float, nullable=False, default=0.8)
     timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=120)
+    # phase：沿用内置的分阶段策略；off/low/medium/high/max：显式思考挡位。
+    thinking_effort: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="phase", server_default="phase"
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -191,7 +195,11 @@ class LLMModel(Base):
 
 class RoleRoute(Base):
     __tablename__ = "role_routes"
-    __table_args__ = (UniqueConstraint("role", "model_id", name="uq_role_model"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "role", "model_id", "thinking_effort", name="uq_role_model_thinking"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     role: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
@@ -199,6 +207,10 @@ class RoleRoute(Base):
         ForeignKey("llm_models.id", ondelete="CASCADE"), nullable=False
     )
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # inherit：跟随模型默认挡位；其他值是该路由条目自己的思考挡位。
+    thinking_effort: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="inherit", server_default="inherit"
+    )
     model: Mapped[LLMModel] = relationship(back_populates="routes")
 
 

@@ -35,7 +35,7 @@ from .services.fanqie import (
     chapter_markdown_to_plain_text,
     plain_text_to_html,
 )
-from .services.llm import LLMResult, LLMService, resolve_models_for_role
+from .services.llm import LLMResult, LLMService, resolve_route_candidates
 from .services.novel import (
     CalendarOutline,
     ChapterNotes,
@@ -613,12 +613,12 @@ class JobWorker:
     ) -> LLMResult | None:
         """按角色路由顺序尝试模型；日历角色无可用模型时返回 None，其余缺失回退或报错。"""
         with self.session_factory() as db:
-            models = resolve_models_for_role(db, role)
-            if not models and role == "calendar":
+            candidates = resolve_route_candidates(db, role)
+            if not candidates and role == "calendar":
                 return None
-            if not models and role in ("repair", "summary"):
-                models = resolve_models_for_role(db, "writer")
-            if not models:
+            if not candidates and role in ("repair", "summary"):
+                candidates = resolve_route_candidates(db, "writer")
+            if not candidates:
                 label = ROLES.get(role, {}).get("label", role)
                 raise ServiceError(
                     "MODEL_NOT_CONFIGURED",
@@ -626,19 +626,33 @@ class JobWorker:
                 )
             db.expunge_all()
         last_error: ServiceError | None = None
-        for model in models:
+        for candidate in candidates:
+            model = candidate.model
+            effective = candidate.thinking_effort
+            # phase 保留内置分阶段行为；模型或路由配置了明确挡位时，该挡位覆盖内置值。
+            if effective == "phase":
+                request_thinking, request_effort = thinking, reasoning_effort
+            else:
+                request_thinking, request_effort = None, None
             try:
                 return await self.llm.complete_with_model(
                     model,
                     messages,
                     mock_kind=mock_kind,
                     mock_context=mock_context,
-                    thinking=thinking,
-                    reasoning_effort=reasoning_effort,
+                    thinking=request_thinking,
+                    reasoning_effort=request_effort,
+                    thinking_effort=effective,
                 )
             except ServiceError as exc:
                 last_error = exc
-                logger.warning("角色 %s 的模型「%s」调用失败：%s", role, model.name, exc.code)
+                logger.warning(
+                    "角色 %s 的模型「%s」（思考挡位 %s）调用失败：%s",
+                    role,
+                    model.name,
+                    effective,
+                    exc.code,
+                )
         if last_error is not None:
             raise ServiceError(
                 last_error.code,
@@ -845,7 +859,8 @@ class JobWorker:
                 messages,
                 mock_kind="plan",
                 mock_context=context,
-                # 蓝图用低强度思考保留全局设计；分章提纲关闭思考以降低延迟。
+                # 按阶段自动（phase）时沿用内置策略：蓝图低思考，分章提纲关闭思考。
+                # 模型默认值或路由条目指定了明确挡位时，由 _llm 覆盖这两个参数。
                 thinking=False if phase == "chapters" else None,
                 reasoning_effort="low" if phase == "blueprint" else None,
             )

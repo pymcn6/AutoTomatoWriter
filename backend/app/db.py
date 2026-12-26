@@ -14,6 +14,26 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE_JOB_SQL = "('queued', 'running', 'waiting_approval', 'paused')"
 
+_ROLE_ROUTES_REBUILD_SQL: tuple[str, ...] = (
+    "ALTER TABLE role_routes RENAME TO role_routes_legacy",
+    """
+    CREATE TABLE role_routes (
+        id INTEGER NOT NULL PRIMARY KEY,
+        role VARCHAR(30) NOT NULL,
+        model_id INTEGER NOT NULL,
+        priority INTEGER NOT NULL,
+        thinking_effort VARCHAR(16) DEFAULT 'inherit' NOT NULL,
+        FOREIGN KEY(model_id) REFERENCES llm_models (id) ON DELETE CASCADE,
+        CONSTRAINT uq_role_model_thinking
+            UNIQUE (role, model_id, thinking_effort)
+    )
+    """,
+    "INSERT INTO role_routes (id, role, model_id, priority, thinking_effort) "
+    "SELECT id, role, model_id, priority, 'inherit' FROM role_routes_legacy",
+    "DROP TABLE role_routes_legacy",
+    "CREATE INDEX ix_role_routes_role ON role_routes (role)",
+)
+
 
 class Base(DeclarativeBase):
     pass
@@ -74,6 +94,7 @@ def init_db(bind: Engine | None = None) -> None:
     if target.dialect.name != "sqlite":
         return
     _ensure_security_columns(target)
+    _ensure_thinking_effort_columns(target)
     _backfill_plan_hashes(target)
     _install_active_job_guard(target)
 
@@ -99,6 +120,74 @@ def _ensure_security_columns(bind: Engine) -> None:
                 # 多进程同时启动时另一个进程可能已完成同一迁移。
                 if "duplicate column name" not in str(exc).lower():
                     raise
+
+
+def _ensure_thinking_effort_columns(bind: Engine) -> None:
+    """给旧库补充可配置的思考挡位，并把角色路由升级为可重复引用同一模型。
+
+    旧表有 UNIQUE(role, model_id)，SQLite 无法直接删除该约束，因此重建
+    role_routes，将原条目无损迁移为 inherit（跟随模型默认挡位）。SQLite 的
+    DDL 默认会隐式提交，这里使用 DBAPI 的显式 BEGIN IMMEDIATE 事务，确保
+    重命名、复制和建索引全部成功才提交；中途失败会完整回滚，重启后可重试。
+    """
+    inspector = inspect(bind)
+    tables = set(inspector.get_table_names())
+    if "llm_models" in tables:
+        columns = {column["name"] for column in inspector.get_columns("llm_models")}
+        if "thinking_effort" not in columns:
+            try:
+                with bind.begin() as conn:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE llm_models ADD COLUMN "
+                            "thinking_effort VARCHAR(16) NOT NULL DEFAULT 'phase'"
+                        )
+                    )
+            except DBAPIError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+            logger.info("数据库迁移：已为 llm_models 增加 thinking_effort")
+    if "role_routes" not in tables:
+        return
+    columns = {column["name"] for column in inspector.get_columns("role_routes")}
+    if "thinking_effort" in columns:
+        return
+    raw = bind.raw_connection()
+    try:
+        dbapi = raw.driver_connection
+        previous_isolation = dbapi.isolation_level
+        dbapi.isolation_level = None
+        cursor = dbapi.cursor()
+        migrated = False
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
+            # 拿锁后重新检查，避免两个进程依据同一份旧结构重复重建。
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'role_routes'"
+            )
+            if cursor.fetchone() is not None:
+                cursor.execute("PRAGMA table_info(role_routes)")
+                current = {row[1] for row in cursor.fetchall()}
+                if "thinking_effort" not in current:
+                    for statement in _ROLE_ROUTES_REBUILD_SQL:
+                        cursor.execute(statement)
+                    migrated = True
+            if migrated:
+                cursor.execute("COMMIT")
+            else:
+                cursor.execute("ROLLBACK")
+        except BaseException:
+            if dbapi.in_transaction:
+                dbapi.rollback()
+            raise
+        finally:
+            cursor.close()
+            dbapi.isolation_level = previous_isolation
+    finally:
+        raw.close()
+    if migrated:
+        logger.info("数据库迁移：角色路由已支持同一模型选择多个思考挡位")
 
 
 def _backfill_plan_hashes(bind: Engine) -> None:

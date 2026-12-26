@@ -30,6 +30,9 @@ export type Audience = "male" | "female";
 export type SignPattern = "1" | "0";
 export type Provider = "openai" | "deepseek" | "openrouter" | "siliconflow" | "custom" | "mock";
 export type RoleKey = "planner" | "writer" | "repair" | "summary" | "calendar";
+export type ThinkingEffort = "off" | "low" | "medium" | "high" | "max";
+export type ModelThinkingEffort = "phase" | ThinkingEffort;
+export type RouteThinkingEffort = "inherit" | ThinkingEffort;
 
 export interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -210,6 +213,7 @@ export interface LLMModel {
   max_output_tokens: number;
   temperature: number;
   timeout_seconds: number;
+  thinking_effort: ModelThinkingEffort;
   enabled: boolean;
   roles?: string[];
   created_at: string;
@@ -226,12 +230,21 @@ export interface ModelWritePayload {
   max_output_tokens: number;
   temperature: number;
   timeout_seconds: number;
+  thinking_effort: ModelThinkingEffort;
   enabled: boolean;
+}
+
+export interface RouteEntry {
+  model_id: number;
+  thinking_effort: RouteThinkingEffort;
 }
 
 export interface RoutesResponse {
   roles: RoleKey[] | string[];
+  /** 兼容旧客户端的去重模型 ID 列表。 */
   routes: Record<string, number[]>;
+  /** 带思考挡位的完整路由；同一模型可出现多次。 */
+  route_entries?: Record<string, RouteEntry[]>;
 }
 
 export interface ModelTestResult {
@@ -637,7 +650,7 @@ export const api = {
   deleteModel: (id: number) => apiFetch<{ ok: boolean }>(`/api/models/${id}`, { method: "DELETE" }),
   testModel: (id: number) => apiFetch<ModelTestResult>(`/api/models/${id}/test`, { method: "POST", body: {} }),
   getRoutes: (signal?: AbortSignal) => apiFetch<RoutesResponse>("/api/routes", { signal }),
-  saveRoutes: (routes: Record<string, number[]>) =>
+  saveRoutes: (routes: Record<string, RouteEntry[]>) =>
     apiFetch<RoutesResponse>("/api/routes", { method: "PUT", body: { routes } }),
 
   // 番茄账号

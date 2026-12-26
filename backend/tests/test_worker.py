@@ -191,6 +191,7 @@ class GatedLLM(LLMService):
         json_mode: bool = True,
         thinking: bool | None = None,
         reasoning_effort: str | None = None,
+        thinking_effort: str | None = None,
     ) -> LLMResult:
         self.kinds.append(mock_kind)
         if self._gate_kind == mock_kind:
@@ -206,6 +207,7 @@ class GatedLLM(LLMService):
             json_mode=json_mode,
             thinking=thinking,
             reasoning_effort=reasoning_effort,
+            thinking_effort=thinking_effort,
         )
 
 

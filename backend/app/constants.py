@@ -25,6 +25,14 @@ ROLES: dict[str, dict[str, str]] = {
 
 ROLE_ORDER = ["planner", "writer", "repair", "summary", "calendar"]
 
+# phase 是模型默认值的“按阶段自动”策略（沿用仅对 DeepSeek 官方接口附加参数的旧行为）；
+# inherit 表示路由条目跟随模型默认值；显式挡位会作为 reasoning_effort 发送。
+THINKING_EFFORTS = ("off", "low", "medium", "high", "max")
+MODEL_THINKING_EFFORTS = ("phase", *THINKING_EFFORTS)
+ROUTE_THINKING_EFFORTS = ("inherit", *THINKING_EFFORTS)
+THINKING_PHASE = "phase"
+THINKING_INHERIT = "inherit"
+
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1"},
     "deepseek": {"label": "DeepSeek", "base_url": "https://api.deepseek.com/v1"},

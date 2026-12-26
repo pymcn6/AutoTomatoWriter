@@ -11,6 +11,10 @@ from .constants import PROVIDER_PRESETS, ROLE_ORDER
 # 这是可精确存储的技术边界，不再对作品篇幅设置业务上限。
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
+ThinkingEffort = Literal["off", "low", "medium", "high", "max"]
+ModelThinkingEffort = Literal["phase", "off", "low", "medium", "high", "max"]
+RouteThinkingEffort = Literal["inherit", "off", "low", "medium", "high", "max"]
+
 
 class LoginRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
@@ -145,6 +149,7 @@ class ModelCreate(BaseModel):
     max_output_tokens: int = Field(default=4096, ge=64, le=131072)
     temperature: float = Field(default=0.8, ge=0.0, le=2.0)
     timeout_seconds: int = Field(default=120, ge=5, le=1200)
+    thinking_effort: ModelThinkingEffort = "phase"
     enabled: bool = True
 
     @model_validator(mode="after")
@@ -166,6 +171,7 @@ class ModelUpdate(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=64, le=131072)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     timeout_seconds: int | None = Field(default=None, ge=5, le=1200)
+    thinking_effort: ModelThinkingEffort | None = None
     enabled: bool | None = None
 
 
@@ -175,10 +181,18 @@ class ModelTestRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=2000)
 
 
+class RouteChoiceIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    model_id: int = Field(gt=0)
+    thinking_effort: RouteThinkingEffort = "inherit"
+
+
 class RoutesPut(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    routes: dict[str, list[int]] = Field(default_factory=dict)
+    # 兼容旧客户端的整数列表；新客户端提交带思考挡位的对象列表。
+    routes: dict[str, list[int | RouteChoiceIn]] = Field(default_factory=dict)
 
     @field_validator("routes")
     @classmethod

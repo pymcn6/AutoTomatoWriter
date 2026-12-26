@@ -20,6 +20,8 @@ import {
   type LLMModel,
   type ModelWritePayload,
   type Provider,
+  type RouteEntry,
+  type RouteThinkingEffort,
 } from "../api";
 import {
   Alert,
@@ -39,15 +41,18 @@ import {
 } from "../ui";
 import {
   DEFAULT_MODEL_FORM,
+  MODEL_THINKING_OPTIONS,
   PROVIDER_LABELS,
   PROVIDER_ORDER,
   PROVIDER_PRESETS,
   ROLE_DEFS,
+  ROUTE_THINKING_OPTIONS,
   buildModelPayload,
   formatDateTime,
   formatNumber,
   providerLabel,
   roleLabel,
+  thinkingEffortLabel,
   validateModelForm,
   type ModelFormErrors,
   type ModelFormState,
@@ -80,6 +85,7 @@ function modelToForm(model: LLMModel): ModelFormState {
     max_output_tokens: String(model.max_output_tokens),
     temperature: String(model.temperature),
     timeout_seconds: String(model.timeout_seconds),
+    thinking_effort: model.thinking_effort ?? "phase",
     enabled: model.enabled,
   };
 }
@@ -96,18 +102,53 @@ function createInitialForm(defaultProvider?: Provider): ModelFormState {
   };
 }
 
+function routeEntryKey(entry: RouteEntry): string {
+  return `${entry.model_id}:${entry.thinking_effort}`;
+}
+
+function isRouteThinkingEffort(value: unknown): value is RouteThinkingEffort {
+  return ROUTE_THINKING_OPTIONS.some((option) => option.value === value);
+}
+
+function routeEffortDisplay(entry: RouteEntry, model: LLMModel): string {
+  return entry.thinking_effort === "inherit"
+    ? `跟随模型 · ${thinkingEffortLabel(model.thinking_effort)}`
+    : `思考：${thinkingEffortLabel(entry.thinking_effort)}`;
+}
+
 function normalizeRoutes(
-  raw: Record<string, number[]> | null | undefined,
+  raw: Record<string, unknown> | null | undefined,
   models: LLMModel[],
   roles: string[],
-): Record<string, number[]> {
+): Record<string, RouteEntry[]> {
   const enabledIds = new Set(models.filter((model) => model.enabled).map((model) => model.id));
-  const result: Record<string, number[]> = {};
+  const result: Record<string, RouteEntry[]> = {};
   for (const role of roles) {
-    const list = Array.isArray(raw?.[role]) ? (raw?.[role] as number[]) : [];
-    result[role] = list.filter(
-      (id, index, listAll) => enabledIds.has(id) && listAll.indexOf(id) === index,
-    );
+    const rawList = Array.isArray(raw?.[role]) ? (raw?.[role] as unknown[]) : [];
+    const seen = new Set<string>();
+    const entries: RouteEntry[] = [];
+    for (const item of rawList) {
+      let modelId: number;
+      let effort: RouteThinkingEffort = "inherit";
+      if (typeof item === "number") {
+        modelId = item;
+      } else if (item && typeof item === "object") {
+        const candidate = item as { model_id?: unknown; thinking_effort?: unknown };
+        modelId = Number(candidate.model_id);
+        if (isRouteThinkingEffort(candidate.thinking_effort)) {
+          effort = candidate.thinking_effort;
+        }
+      } else {
+        continue;
+      }
+      if (!Number.isInteger(modelId) || !enabledIds.has(modelId)) continue;
+      const entry: RouteEntry = { model_id: modelId, thinking_effort: effort };
+      const key = routeEntryKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(entry);
+    }
+    result[role] = entries;
   }
   return result;
 }
@@ -459,6 +500,31 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
             </Field>
           </div>
 
+          <Field
+            label="思考程度（默认挡位）"
+            htmlFor="model-thinking_effort"
+            hint={
+              isMock
+                ? "模拟模型不调用外部接口，不会发送思考参数。"
+                : "按阶段自动：蓝图用低思考、分章提纲关闭思考，其余调用跟随接口默认值。显式选择挡位后，规划、写作、扩写、摘要和日历默认都用该挡位；还可在下方角色路由中为每个条目单独覆盖。实际效果取决于模型与网关是否支持思考参数。"
+            }
+          >
+            <select
+              {...fieldProps("thinking_effort")}
+              value={form.thinking_effort}
+              disabled={isMock}
+              onChange={(event) =>
+                update("thinking_effort", event.target.value as ModelFormState["thinking_effort"])
+              }
+            >
+              {MODEL_THINKING_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+
           <Checkbox
             id="model-enabled"
             label="启用这个模型"
@@ -480,7 +546,7 @@ export default function ModelsPage() {
   const toast = useToast();
   const [models, setModels] = useState<LLMModel[]>([]);
   const [roles, setRoles] = useState<string[]>(ALL_ROLE_KEYS);
-  const [routes, setRoutes] = useState<Record<string, number[]>>({});
+  const [routes, setRoutes] = useState<Record<string, RouteEntry[]>>({});
   const [routesDirty, setRoutesDirty] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -521,7 +587,12 @@ export default function ModelsPage() {
           Array.isArray(routeData.roles) && routeData.roles.length > 0
             ? routeData.roles
             : ALL_ROLE_KEYS;
-        const serverRoutes = routeData.routes && typeof routeData.routes === "object" ? routeData.routes : {};
+        const serverRoutes =
+          routeData.route_entries && typeof routeData.route_entries === "object"
+            ? routeData.route_entries
+            : routeData.routes && typeof routeData.routes === "object"
+              ? routeData.routes
+              : {};
         setModels(list);
         setRoles(nextRoles);
         setRoutes((previous) =>
@@ -563,26 +634,32 @@ export default function ModelsPage() {
     setRouteMessage(null);
   };
 
-  const addModelToRoute = (role: string, modelId: number) => {
+  const addModelToRoute = (
+    role: string,
+    modelId: number,
+    thinkingEffort: RouteThinkingEffort = "inherit",
+  ) => {
     if (!Number.isInteger(modelId) || modelId <= 0) return;
     const current = routes[role] ?? [];
-    if (current.includes(modelId)) return;
+    const nextEntry: RouteEntry = { model_id: modelId, thinking_effort: thinkingEffort };
+    const nextKey = routeEntryKey(nextEntry);
+    if (current.some((entry) => routeEntryKey(entry) === nextKey)) return;
     if (current.length >= 50) {
-      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型，请先移除不用的模型。" });
+      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型调用条目，请先移除不用的条目。" });
       return;
     }
     setRoutes((previous) => {
       const list = previous[role] ?? [];
-      if (list.includes(modelId)) return previous;
-      return { ...previous, [role]: [...list, modelId] };
+      if (list.some((entry) => routeEntryKey(entry) === nextKey)) return previous;
+      return { ...previous, [role]: [...list, nextEntry] };
     });
     markRoutesChanged();
   };
 
-  const removeModelFromRoute = (role: string, modelId: number) => {
+  const removeModelFromRoute = (role: string, entryKey: string) => {
     setRoutes((previous) => ({
       ...previous,
-      [role]: (previous[role] ?? []).filter((id) => id !== modelId),
+      [role]: (previous[role] ?? []).filter((entry) => routeEntryKey(entry) !== entryKey),
     }));
     markRoutesChanged();
   };
@@ -601,24 +678,26 @@ export default function ModelsPage() {
   const handleSaveRoutes = async () => {
     if (anyBusy) return;
     if (orderedRoles.some((role) => (routes[role] ?? []).length > 50)) {
-      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型，请先移除不用的模型。" });
+      setRouteMessage({ tone: "danger", message: "每个角色最多分配 50 个模型调用条目，请先移除不用的条目。" });
       return;
     }
     setBusyKey("routes");
     setRouteMessage(null);
     requestSeqRef.current += 1;
     try {
-      const payload: Record<string, number[]> = {};
+      const payload: Record<string, RouteEntry[]> = {};
       for (const role of orderedRoles) payload[role] = routes[role] ?? [];
       const saved = await api.saveRoutes(payload);
       const nextRoles = Array.isArray(saved.roles) && saved.roles.length > 0 ? saved.roles : orderedRoles;
-      const nextRoutes = normalizeRoutes(saved.routes ?? payload, models, nextRoles);
+      const nextRoutes = normalizeRoutes(saved.route_entries ?? saved.routes ?? payload, models, nextRoles);
       setRoles(nextRoles);
       setRoutes(nextRoutes);
       setModels((previous) =>
         previous.map((model) => ({
           ...model,
-          roles: nextRoles.filter((role) => (nextRoutes[role] ?? []).includes(model.id)),
+          roles: nextRoles.filter((role) =>
+            (nextRoutes[role] ?? []).some((entry) => entry.model_id === model.id),
+          ),
         })),
       );
       applyRoutesDirty(false);
@@ -643,7 +722,7 @@ export default function ModelsPage() {
       const data = await api.getRoutes();
       if (seq !== requestSeqRef.current) return;
       const serverRoles = Array.isArray(data.roles) && data.roles.length > 0 ? data.roles : orderedRoles;
-      setRoutes(normalizeRoutes(data.routes, models, serverRoles));
+      setRoutes(normalizeRoutes(data.route_entries ?? data.routes, models, serverRoles));
       applyRoutesDirty(false);
       toast.info("已撤销未保存的路由更改。");
     } catch (err) {
@@ -908,6 +987,10 @@ export default function ModelsPage() {
                       </dd>
                     </div>
                     <div>
+                      <dt>思考程度</dt>
+                      <dd>{isMock ? "不适用（模拟模型）" : thinkingEffortLabel(model.thinking_effort)}</dd>
+                    </div>
+                    <div>
                       <dt>最近更新</dt>
                       <dd>{formatDateTime(model.updated_at)}</dd>
                     </div>
@@ -967,7 +1050,7 @@ export default function ModelsPage() {
       <Card className="routes-card">
         <SectionTitle
           title="角色路由"
-          description="为每个角色安排模型顺序。排在第一位的已启用模型优先使用；调用失败时按顺序尝试后面的模型。"
+          description="为每个角色安排模型与思考挡位的调用顺序。排在第一位的可用条目优先；调用失败时按顺序尝试后面的条目。"
           action={
             <Badge tone={routesDirty ? "warning" : "neutral"} dot>
               {routesDirty ? "有未保存的更改" : "已与服务端同步"}
@@ -975,7 +1058,7 @@ export default function ModelsPage() {
           }
         />
         <p className="routes-explain">
-          只有已启用的模型可以被加入路由，未启用的模型不参与调用。每个角色自上而下依次尝试，保存后立即生效。尚未添加任何模型时，请先在上方添加模型。
+          只有已启用的模型可以被加入路由。同一模型可加入多个不同思考挡位，并按条目顺序依次尝试；「跟随模型设置」会随模型默认值变化，显式挡位则覆盖默认值。每个角色最多 50 个条目，保存后立即生效；尚未添加模型时请先在上方添加。
         </p>
 
         {routeMessage ? (
@@ -988,7 +1071,22 @@ export default function ModelsPage() {
           {orderedRoles.map((role) => {
             const definition = ROLE_DEFS.find((item) => item.key === role);
             const list = routes[role] ?? [];
-            const available = enabledModels.filter((model) => !list.includes(model.id));
+            const availableByModel = enabledModels
+              .map((model) => ({
+                model,
+                options: ROUTE_THINKING_OPTIONS.filter(
+                  (option) =>
+                    !list.some(
+                      (entry) =>
+                        entry.model_id === model.id && entry.thinking_effort === option.value,
+                    ),
+                ),
+              }))
+              .filter((group) => group.options.length > 0);
+            const availableCount = availableByModel.reduce(
+              (total, group) => total + group.options.length,
+              0,
+            );
             const roleTitleId = `route-role-${role}`;
             return (
               <section key={role} className="route-row" aria-labelledby={roleTitleId}>
@@ -1001,7 +1099,7 @@ export default function ModelsPage() {
                     {definition?.description ?? "由服务端提供的模型角色。"}
                   </p>
                   <span className={`route-count${list.length === 0 ? " route-count-empty" : ""}`}>
-                    {list.length > 0 ? `已安排 ${list.length} 个模型` : "尚未分配模型"}
+                    {list.length > 0 ? `已安排 ${list.length} 个调用条目` : "尚未分配模型"}
                   </span>
                 </div>
 
@@ -1010,14 +1108,28 @@ export default function ModelsPage() {
                     {list.length === 0 ? (
                       <p className="route-empty">尚未分配模型，此角色暂时无法调用模型。</p>
                     ) : (
-                      list.map((modelId, index) => {
-                        const model = models.find((item) => item.id === modelId);
+                      list.map((entry, index) => {
+                        const model = models.find((item) => item.id === entry.model_id);
                         if (!model) return null;
+                        const entryKey = routeEntryKey(entry);
+                        const effortDisplay = routeEffortDisplay(entry, model);
+                        const candidateLabel = `${model.name} · ${effortDisplay}`;
                         return (
-                          <div key={modelId} className="route-chip" title={`${model.name}（${providerLabel(model.provider)}）`}>
+                          <div
+                            key={entryKey}
+                            className="route-chip"
+                            title={`${model.name}（${providerLabel(model.provider)} / ${model.model_name}） · ${effortDisplay}`}
+                          >
                             <span className="route-chip-order" aria-hidden="true">{index + 1}</span>
                             <span className="route-chip-body">
-                              <span className="route-chip-name">{model.name}</span>
+                              <span className="route-chip-heading">
+                                <span className="route-chip-name">{model.name}</span>
+                                <span
+                                  className={`route-chip-effort${entry.thinking_effort === "inherit" ? " route-chip-effort-inherit" : ""}`}
+                                >
+                                  {effortDisplay}
+                                </span>
+                              </span>
                               <span className="route-chip-meta">
                                 {providerLabel(model.provider)} · {model.model_name}
                               </span>
@@ -1026,7 +1138,7 @@ export default function ModelsPage() {
                               <button
                                 type="button"
                                 className="route-icon-btn"
-                                aria-label={`上移「${model.name}」`}
+                                aria-label={`上移「${candidateLabel}」`}
                                 title="上移"
                                 disabled={index === 0 || anyBusy}
                                 onClick={() => moveModelInRoute(role, index, -1)}
@@ -1036,7 +1148,7 @@ export default function ModelsPage() {
                               <button
                                 type="button"
                                 className="route-icon-btn"
-                                aria-label={`下移「${model.name}」`}
+                                aria-label={`下移「${candidateLabel}」`}
                                 title="下移"
                                 disabled={index === list.length - 1 || anyBusy}
                                 onClick={() => moveModelInRoute(role, index, 1)}
@@ -1046,10 +1158,10 @@ export default function ModelsPage() {
                               <button
                                 type="button"
                                 className="route-icon-btn route-icon-remove"
-                                aria-label={`从${roleLabel(role)}移除「${model.name}」`}
+                                aria-label={`从${roleLabel(role)}移除「${candidateLabel}」`}
                                 title="移除"
                                 disabled={anyBusy}
-                                onClick={() => removeModelFromRoute(role, modelId)}
+                                onClick={() => removeModelFromRoute(role, entryKey)}
                               >
                                 <X size={15} weight="bold" aria-hidden="true" />
                               </button>
@@ -1062,29 +1174,45 @@ export default function ModelsPage() {
 
                   <div className="route-add-row">
                     <label htmlFor={`route-add-${role}`} className="sr-only">
-                      为{roleLabel(role)}添加模型
+                      为{roleLabel(role)}添加模型与思考挡位
                     </label>
                     <select
                       id={`route-add-${role}`}
                       className="input route-add-select"
                       value=""
-                      disabled={available.length === 0 || anyBusy}
+                      disabled={availableCount === 0 || anyBusy}
                       onChange={(event) => {
-                        const modelId = Number(event.target.value);
-                        if (Number.isInteger(modelId) && modelId > 0) addModelToRoute(role, modelId);
+                        const raw = event.target.value;
+                        const separator = raw.lastIndexOf(":");
+                        const modelId = Number(raw.slice(0, separator));
+                        const effort = raw.slice(separator + 1);
+                        if (
+                          separator > 0 &&
+                          Number.isInteger(modelId) &&
+                          modelId > 0 &&
+                          isRouteThinkingEffort(effort)
+                        ) {
+                          addModelToRoute(role, modelId, effort);
+                        }
                       }}
                     >
                       <option value="" disabled>
-                        {available.length > 0
-                          ? "添加模型到该角色…"
+                        {availableCount > 0
+                          ? "添加模型与思考挡位…"
                           : enabledModels.length === 0
                             ? "请先添加并启用模型"
-                            : "所有已启用模型都已在该角色的路由中"}
+                            : "所有已启用模型的思考挡位都已加入该角色"}
                       </option>
-                      {available.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.name} · {providerLabel(model.provider)} / {model.model_name}
-                        </option>
+                      {availableByModel.map(({ model, options }) => (
+                        <optgroup key={model.id} label={`${model.name} · ${model.model_name}`}>
+                          {options.map((option) => (
+                            <option key={option.value} value={`${model.id}:${option.value}`}>
+                              {option.value === "inherit"
+                                ? `${option.label}（当前：${thinkingEffortLabel(model.thinking_effort)}）`
+                                : option.label}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </div>

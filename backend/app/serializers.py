@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .constants import ROLE_ORDER
+from .constants import ROLE_ORDER, THINKING_INHERIT
 from .models import Book, Chapter, Job, JobEvent, LLMModel, Publication, RoleRoute
 
 
@@ -242,6 +242,7 @@ def model_dict(db: Session, model: LLMModel) -> dict[str, Any]:
         "max_output_tokens": model.max_output_tokens,
         "temperature": model.temperature,
         "timeout_seconds": model.timeout_seconds,
+        "thinking_effort": model.thinking_effort,
         "enabled": bool(model.enabled),
         "roles": model_roles(db, model.id),
         "created_at": iso(model.created_at),
@@ -251,10 +252,20 @@ def model_dict(db: Session, model: LLMModel) -> dict[str, Any]:
 
 def routes_payload(db: Session) -> dict[str, Any]:
     routes: dict[str, list[int]] = {role: [] for role in ROLE_ORDER}
+    route_entries: dict[str, list[dict[str, Any]]] = {role: [] for role in ROLE_ORDER}
     rows = db.scalars(
         select(RoleRoute).order_by(RoleRoute.role, RoleRoute.priority.asc(), RoleRoute.id.asc())
     ).all()
     for row in rows:
-        if row.role in routes and row.model_id not in routes[row.role]:
+        if row.role not in routes:
+            continue
+        # routes 保留旧版按模型 ID 去重的调用顺序；route_entries 是带思考挡位的完整路由。
+        if row.model_id not in routes[row.role]:
             routes[row.role].append(row.model_id)
-    return {"roles": list(ROLE_ORDER), "routes": routes}
+        route_entries[row.role].append(
+            {
+                "model_id": row.model_id,
+                "thinking_effort": row.thinking_effort or THINKING_INHERIT,
+            }
+        )
+    return {"roles": list(ROLE_ORDER), "routes": routes, "route_entries": route_entries}

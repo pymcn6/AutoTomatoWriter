@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
-from ..constants import ROLE_ORDER
+from ..constants import ROLE_ORDER, THINKING_INHERIT
 from ..deps import get_app_settings, get_db, require_ready_principal
 from ..errors import ApiError, ServiceError
 from ..models import LLMModel, RoleRoute, utcnow
@@ -45,6 +45,7 @@ _EDITABLE_SCALARS = (
     "max_output_tokens",
     "temperature",
     "timeout_seconds",
+    "thinking_effort",
     "enabled",
 )
 
@@ -95,6 +96,7 @@ def create_model(
         max_output_tokens=payload.max_output_tokens,
         temperature=payload.temperature,
         timeout_seconds=payload.timeout_seconds,
+        thinking_effort=payload.thinking_effort,
         enabled=payload.enabled,
     )
     plain_key = normalized.get("api_key_plain")
@@ -207,29 +209,48 @@ def put_routes(payload: RoutesPut, db: Session = Depends(get_db)) -> dict:
     for role in provided:
         if role not in ROLE_ORDER:
             raise ApiError(400, "INVALID_ROLE", f"未知的模型角色：{role}。")
-    referenced = {model_id for ids in provided.values() for model_id in ids}
+    # 同一模型可以用不同思考挡位多次进入同一个角色；完全相同（模型 + 挡位）
+    # 的重复条目保留首次出现的位置，与旧版对重复模型 ID 的去重语义一致。
+    normalized: dict[str, list[tuple[int, str]]] = {}
+    referenced: set[int] = set()
+    for role, items in provided.items():
+        choices: list[tuple[int, str]] = []
+        seen: set[tuple[int, str]] = set()
+        for item in items:
+            if isinstance(item, int):
+                model_id, effort = item, THINKING_INHERIT
+            else:
+                model_id, effort = item.model_id, item.thinking_effort
+            key = (model_id, effort)
+            if key in seen:
+                continue
+            seen.add(key)
+            choices.append(key)
+            referenced.add(model_id)
+        normalized[role] = choices
     models = (
         {row.id: row for row in db.scalars(select(LLMModel).where(LLMModel.id.in_(referenced))).all()}
         if referenced
         else {}
     )
-    for ids in provided.values():
-        for model_id in ids:
+    for choices in normalized.values():
+        for model_id, _effort in choices:
             model = models.get(model_id)
             if model is None:
                 raise ApiError(400, "MODEL_NOT_FOUND", f"模型 {model_id} 不存在。")
             if not model.enabled:
                 raise ApiError(400, "MODEL_DISABLED", f"模型「{model.name}」已停用，不能加入路由。")
-    for role, ids in provided.items():
+    for role, choices in normalized.items():
         db.execute(delete(RoleRoute).where(RoleRoute.role == role))
-        seen: set[int] = set()
-        priority = 1
-        for model_id in ids:
-            if model_id in seen:
-                continue
-            seen.add(model_id)
-            db.add(RoleRoute(role=role, model_id=model_id, priority=priority))
-            priority += 1
+        for priority, (model_id, effort) in enumerate(choices, start=1):
+            db.add(
+                RoleRoute(
+                    role=role,
+                    model_id=model_id,
+                    priority=priority,
+                    thinking_effort=effort,
+                )
+            )
     db.commit()
     return routes_payload(db)
 
