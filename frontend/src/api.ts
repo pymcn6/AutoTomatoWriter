@@ -251,29 +251,10 @@ export interface FanqieStatus {
   last_check_message: string;
 }
 
-export type FanqieLoginStatus =
-  | "waiting_scan"
-  | "scanned"
-  | "confirming"
-  | "connecting"
-  | "connected"
-  | "expired"
-  | "cancelled";
-
-export interface FanqieQrLogin {
-  login_id: string;
-  status: FanqieLoginStatus;
-  qrcode: string;
-  instruction: string;
-  expires_at: string;
-  poll_interval_seconds: number;
-}
-
-export interface FanqieLoginPoll {
-  login_id?: string;
-  status: FanqieLoginStatus;
-  message?: string;
-  poll_interval_seconds: number;
+export interface FanqieCookieLoginPayload {
+  cookie: string;
+  /** 通常留空；仅在服务端自动申请写令牌失败时作为备用项提交。 */
+  csrf_token?: string;
 }
 
 export interface OptionItem {
@@ -518,10 +499,12 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   }
 
   if (!response.ok) {
-    if (response.status === 401 && !skipAuthEvent) {
+    const error = buildHttpError(response.status, data);
+    // 番茄上游失效同样返回 401，但它只表示发布渠道未登录，不代表本应用会话失效。
+    if (response.status === 401 && error.code === "UNAUTHORIZED" && !skipAuthEvent) {
       window.dispatchEvent(new Event("atw:unauthorized"));
     }
-    throw buildHttpError(response.status, data);
+    throw error;
   }
 
   return data as T;
@@ -599,12 +582,8 @@ export const api = {
 
   // 番茄账号
   getFanqieStatus: (signal?: AbortSignal) => apiFetch<FanqieStatus>("/api/fanqie/status", { signal }),
-  startFanqieLogin: () =>
-    apiFetch<FanqieQrLogin>("/api/fanqie/login/start", { method: "POST" }),
-  pollFanqieLogin: (loginId: string, signal?: AbortSignal) =>
-    apiFetch<FanqieLoginPoll>(`/api/fanqie/login/${encodeURIComponent(loginId)}`, { signal }),
-  cancelFanqieLogin: () =>
-    apiFetch<{ status: FanqieLoginStatus; message: string }>("/api/fanqie/login", { method: "DELETE" }),
+  saveFanqieCredentials: (payload: FanqieCookieLoginPayload) =>
+    apiFetch<FanqieStatus>("/api/fanqie/credentials", { method: "POST", body: payload }),
   clearFanqieCredentials: () =>
     apiFetch<FanqieStatus>("/api/fanqie/credentials", { method: "DELETE" }),
   probeFanqie: () => apiFetch<FanqieStatus>("/api/fanqie/probe", { method: "POST" }),

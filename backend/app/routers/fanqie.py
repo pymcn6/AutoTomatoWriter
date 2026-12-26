@@ -9,7 +9,13 @@ from ..deps import get_db, require_ready_principal
 from ..errors import ApiError, ServiceError
 from ..schemas import FanqieCredentialsIn
 from ..serializers import utc_text
-from ..services.fanqie import FanqieAccountService, FanqieService
+from ..services.fanqie import (
+    FanqieAccountService,
+    FanqieCredentials,
+    FanqieService,
+    normalize_cookie,
+    normalize_csrf_token,
+)
 
 router = APIRouter(
     prefix="/api/fanqie",
@@ -19,10 +25,6 @@ router = APIRouter(
 
 
 def _map_error(exc: ServiceError) -> ApiError:
-    if exc.code == "FANQIE_LOGIN_NOT_FOUND":
-        return ApiError(404, exc.code, exc.message)
-    if exc.code == "FANQIE_LOGIN_REPLACED":
-        return ApiError(409, exc.code, exc.message)
     if exc.code == "FANQIE_NOT_CONFIGURED":
         return ApiError(409, "FANQIE_NOT_CONFIGURED", exc.message)
     if exc.code == "FANQIE_AUTH":
@@ -53,7 +55,7 @@ def _runtime_service(request: Request, db: Session) -> FanqieService:
         raise ApiError(
             409,
             "FANQIE_NOT_CONFIGURED",
-            "尚未扫码登录番茄账号，请先在“番茄账号”页面完成扫码登录。",
+            "尚未填写并验证番茄账号 Cookie，请先在“番茄账号”页面保存 Cookie。",
         )
     rule_service = request.app.state.rule_service
     _, rules = rule_service.current(db)
@@ -93,50 +95,45 @@ def fanqie_status(
     return _status_payload(request.app.state.fanqie_account, db)
 
 
-@router.post("/login/start")
-async def start_fanqie_login(
-    request: Request, db: Session = Depends(get_db)
-) -> dict[str, Any]:
-    login = request.app.state.fanqie_login
-    try:
-        return await login.start(db)
-    except ServiceError as exc:
-        db.rollback()
-        raise _map_error(exc) from exc
-
-
-@router.get("/login/{login_id}")
-async def poll_fanqie_login(
-    login_id: str, request: Request, db: Session = Depends(get_db)
-) -> dict[str, Any]:
-    login = request.app.state.fanqie_login
-    try:
-        return await login.poll(db, login_id)
-    except ServiceError as exc:
-        db.rollback()
-        raise _map_error(exc) from exc
-
-
-@router.delete("/login")
-async def cancel_fanqie_login(request: Request) -> dict[str, Any]:
-    login = request.app.state.fanqie_login
-    with request.app.state.session_factory() as db:
-        try:
-            return await login.cancel(db)
-        except ServiceError as exc:
-            db.rollback()
-            raise _map_error(exc) from exc
-
-
 @router.post("/credentials")
-def save_fanqie_credentials(
+async def save_fanqie_credentials(
     payload: FanqieCredentialsIn,
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    """Obtain the write token as needed, validate the Cookie and store both only on success.
+
+    A manually supplied write token is syntax-checked only; it is not exercised
+    against Fanqie before saving because no rule-safe non-destructive check exists.
+    The Cookie itself must always pass a real probe first.
+    """
+
     account: FanqieAccountService = request.app.state.fanqie_account
     try:
-        account.save(db, cookie=payload.cookie, csrf_token=payload.csrf_token)
+        cookie = normalize_cookie(payload.cookie)
+        csrf_token = (
+            normalize_csrf_token(payload.csrf_token)
+            if payload.csrf_token and payload.csrf_token.strip()
+            else None
+        )
+        _, rules = request.app.state.rule_service.current(db)
+        factory = request.app.state.fanqie_factory
+        if csrf_token is None:
+            draft = factory(
+                rules, FanqieCredentials(cookie=cookie, csrf_token="csrf-pending")
+            )
+            csrf_token = await draft.fetch_csrf_token()
+        fanqie = factory(rules, FanqieCredentials(cookie=cookie, csrf_token=csrf_token))
+        info = await fanqie.probe()
+        count = 0
+        if isinstance(info, dict):
+            try:
+                count = int(info.get("book_count", 0))
+            except (TypeError, ValueError):
+                count = 0
+        # 凭据与首次探测结果必须同一事务提交，避免出现“接口报错但新凭据已生效”。
+        account.save(db, cookie=cookie, csrf_token=csrf_token, commit=False)
+        account.record_probe(db, status="ok", message=f"连接成功，已读取到 {count} 本作品。")
     except ServiceError as exc:
         db.rollback()
         raise _map_error(exc) from exc
@@ -149,7 +146,6 @@ def clear_fanqie_credentials(
 ) -> dict[str, Any]:
     account: FanqieAccountService = request.app.state.fanqie_account
     account.clear(db)
-    request.app.state.fanqie_login.clear_pending(db)
     return _status_payload(account, db)
 
 

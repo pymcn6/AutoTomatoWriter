@@ -263,12 +263,14 @@ def configure_mock_routes(client: TestClient) -> int:
 
 
 def configure_fanqie(client: TestClient) -> None:
-    response = client.post(
-        "/api/fanqie/credentials",
-        json={"cookie": "sessionid=test-session-value; uid=123456", "csrf_token": "csrf-test-token"},
-        headers=H,
-    )
-    assert response.status_code == 200, response.text
+    # 这条测试只准备已配置状态，不验证登录接口；接口本身由 test_api 用假服务覆盖。
+    # 不能在这里真实联网验证，因为部分用例使用真实 FanqieService 和假站点路由。
+    with client.app.state.session_factory() as db:
+        client.app.state.fanqie_account.save(
+            db,
+            cookie="sessionid=test-session-value; uid=123456",
+            csrf_token="csrf-test-token",
+        )
 
 
 def create_book(client: TestClient, **overrides: Any) -> dict[str, Any]:

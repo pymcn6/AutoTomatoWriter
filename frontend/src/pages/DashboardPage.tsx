@@ -169,10 +169,10 @@ export default function DashboardPage() {
         ? "暂时无法读取番茄账号状态，请稍后重试。"
         : fanqieConfigured
           ? `最近探测：${fanqieCheck.label}${data.fanqie.value?.last_check_message ? ` · ${data.fanqie.value.last_check_message}` : ""}`
-          : "按页面提示用本人手机 App 扫码登录后，才能发布章节或同步分类与标签。",
+          : "在“番茄账号”页粘贴本人浏览器中的 Cookie 并验证后，才能发布章节或同步分类与标签。",
       note: data.fanqie.error ? "读取失败" : fanqieConfigured ? "已配置" : "待配置",
       to: "/fanqie",
-      action: fanqieConfigured ? "查看账号状态" : "去扫码登录",
+      action: fanqieConfigured ? "查看账号状态" : "去填写 Cookie",
       icon: Key,
     },
     {

@@ -10,9 +10,9 @@
 
 ![番茄写作台工作台界面](docs/screenshots/dashboard.png)
 
-![番茄账号扫码登录界面](docs/screenshots/fanqie-login.png)
+![番茄账号 Cookie 登录界面](docs/screenshots/fanqie-login.png)
 
-界面截图使用内置测试数据；扫码登录页不包含有效二维码。
+界面截图使用内置测试数据；不包含有效 Cookie、写令牌或真实账号凭据。
 
 ## 能做什么
 
@@ -49,7 +49,7 @@ docker compose up -d
 推荐顺序：
 
 1. 在“模型”里添加至少一个可用模型，并在“角色分工”中安排规划与写作模型。想先看流程可添加 `mock` 模型，它只生成结构完整的测试文本。
-2. 在“番茄账号”按页面提示用本人手机 App 扫码登录，成功后点一次检测。登录 Cookie 和写令牌只在服务端加密保存，页面不会回显。
+2. 在“番茄账号”按页面步骤，从本人浏览器的请求标头复制完整 Cookie 并粘贴保存。写令牌留空时，服务端会先自动申请写令牌，再用 Cookie 与写令牌探测登录，成功后加密保存。保存后点一次“探测登录状态”；获取方法见[使用说明](docs/USAGE.md#番茄账号怎么用-cookie-登录)。
 3. 新建书籍。可先开启“规划后暂停”，确认规划后再继续。
 4. 在任务页看进度与日志；章节写好后可自动发布，也可在书稿里手动发布或重试。
 
@@ -119,6 +119,6 @@ Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`。前端开发�
 
 ## 说明与署名
 
-写作方法、阶段提示词、字数检查与项目校验来自 [PenglongHuang/chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)（MIT）。番茄作者后台的接口行为参考 [fuhei/tomato-writer-mcp](https://github.com/fuhei/tomato-writer-mcp)，番茄扫码登录流程参考 [fysh1010/mcp-server-fanqie](https://github.com/fysh1010/mcp-server-fanqie)（MIT）；Python 适配层重写，没有打包对方源码。完整署名与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+写作方法、阶段提示词、字数检查与项目校验来自 [PenglongHuang/chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)（MIT）。番茄作者后台的接口行为参考 [fuhei/tomato-writer-mcp](https://github.com/fuhei/tomato-writer-mcp)，番茄写令牌的获取方式参考 [fysh1010/mcp-server-fanqie](https://github.com/fysh1010/mcp-server-fanqie)（MIT）；Python 适配层重写，没有打包对方源码。完整署名与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 本项目以 MIT 许可发布。使用前请确认你拥有相关账号的授权，并遵守番茄平台规则和所在地法律。平台接口会变化，作者不对账号处罚、内容发布结果或模型生成质量作保证。

@@ -7,6 +7,7 @@
 - 成功响应直接返回资源对象或数组。
 - 失败响应为 `{"error": {"code": "错误码", "message": "可读说明", "extra": {}}}`。422 也使用这个格式。
 - Cookie 会话的写请求必须带 `X-Requested-With: AutoTomatoWriter`。前端对所有请求都带这个头。
+- 只有本站会话失效的 401 才使用 `UNAUTHORIZED` 错误码并触发重新登录；`FANQIE_AUTH` 表示番茄登录态失效，前端不得据此退出本站会话。
 - 时间使用 UTC ISO 8601 字符串，建议带 `Z`。
 - 除 `/health`、`/auth/status`、`/auth/login` 外都需要登录。未改初始授权码时只允许访问认证接口。
 - 列表接口直接返回数组。`/books/{id}` 返回完整书籍详情。
@@ -55,14 +56,12 @@ Publication 状态：`queued|publishing|published|failed|needs_attention|cancell
 ## 番茄账号与规则
 
 - `GET /api/fanqie/status` → `{"configured":bool,"updated_at":string|null,"last_checked_at":string|null,"last_check_status":"never|untested|ok|error|auth_error|rate_limited","last_check_message":string}`。
-- `POST /api/fanqie/login/start`（需 `X-Requested-With`）→ `{login_id,status:"waiting_scan",qrcode,instruction,expires_at,poll_interval_seconds}`。`qrcode` 是可直接显示的图片 data URL；新请求会替换尚未完成的登录。同一时间只保留一个待确认登录。
-- `GET /api/fanqie/login/{login_id}` → `{login_id,status,poll_interval_seconds,message?}`。`status` 为 `waiting_scan|scanned|confirming|connecting|connected|expired|cancelled`；`connected` 表示 Cookie 与写令牌已一起加密保存。轮询过快会返回上次状态。登录不存在或已替换返回 404 `FANQIE_LOGIN_NOT_FOUND`。
-- `DELETE /api/fanqie/login`（需 `X-Requested-With`）→ 取消待确认登录，返回 `{status:"cancelled",message}`。
-- `POST /api/fanqie/credentials` `{cookie,csrf_token}` → 低层兼容入口，保存并加密，返回状态；界面不使用。400 表示格式无效。
-- `DELETE /api/fanqie/credentials` → 清除已保存凭据和待确认登录，返回状态。
+- `POST /api/fanqie/credentials` `{cookie,csrf_token?}` → 验证并保存 Cookie：先规整输入，未提供 `csrf_token` 时用该 Cookie 向番茄作者接口自动申请写令牌，再用它探测登录并读取作品数。验证成功后在同一事务里加密保存 Cookie 与写令牌并写入最近探测 `ok`，返回状态；任何一步失败都不替换已有凭据。手动填写 `csrf_token` 时只检查格式，跳过自动申请；没有可用的无损写权限探测，因此保存成功只代表 Cookie 已探测有效，不能视为写令牌已验证。`cookie` 必填（最多 20000 字符，服务端规整到最多 12000，只接受可见 ASCII）；`csrf_token` 可省略或留空，填写时最多 4000 字符。失败：400 `FANQIE_CREDENTIAL_INVALID`（输入格式）、401 `FANQIE_AUTH`（番茄登录态无效，包括自动申请写令牌时所有路由均返回 401/403）、429 `FANQIE_RATE_LIMITED` 或 502 `FANQIE_CSRF_FAILED`/其他上游错误。
+- `DELETE /api/fanqie/credentials` → 清除已保存的 Cookie 与写令牌，返回状态；也会清理旧版扫码流程遗留的临时登录状态。
 - `POST /api/fanqie/probe` → 返回状态；验证登录并尽量读取分类与书籍。凭据无效更新为 `auth_error`；限流 `rate_limited`；网络错误 `error`；成功 `ok`。不让探测失败变成 500。
 - `GET /api/fanqie/categories?gender=male|female` → `[{"id":"...","name":"..."}]`；`GET /api/fanqie/labels?gender=...` 同结构。未配置番茄账号返回 409 `FANQIE_NOT_CONFIGURED`，平台失败返回 502/401 等带错误码的 JSON。
 - `GET /api/fanqie/books?fallback=false|true` → 同样的 id/name 数组（可附原始可用字段，只选安全标量）。
+- 升级启动、保存凭据或清除凭据时会删除旧版扫码留下的 `fanqie_login_pending_encrypted`；已经加密保存的 Cookie 与写令牌不受影响。原 `/api/fanqie/login/*` 扫码接口已移除。
 - `GET /api/rules` → RuleService.meta 的结果；`GET /api/rules/content` → `{...meta, rules: 当前规则 JSON}`；`POST /api/rules/refresh` → `{"ok":bool,"updated":bool,"revision":int,"message":string,"checked_at":string}`。
 
 ## worker 行为

@@ -327,5 +327,108 @@ def test_credential_normalization_rejects_malformed_values():
     assert normalize_csrf_token("x-secsdk-csrf-token: abc-123") == "abc-123"
     with pytest.raises(ServiceError):
         normalize_cookie("no-equals-sign")
+    for non_ascii in ("sessionid=abc; note=中文", "sessionid=abc; note=\u00a0x"):
+        with pytest.raises(ServiceError) as caught:
+            normalize_cookie(non_ascii)
+        assert caught.value.code == "FANQIE_CREDENTIAL_INVALID"
+        assert "ASCII" in caught.value.message
     with pytest.raises(ServiceError):
         normalize_csrf_token("bad token with spaces")
+
+
+async def test_fetch_csrf_token_uses_protected_author_api_like_the_browser_sdk(settings):
+    recorder = Recorder(
+        [httpx.Response(200, headers={"x-ware-csrf-token": "0,  sdk-csrf-token-456 ,86370000,success"})]
+    )
+    service = _service(settings, recorder)
+    assert await service.fetch_csrf_token() == "sdk-csrf-token-456"
+
+    request = recorder.requests[0]
+    assert request.method == "HEAD"
+    assert request.url.path == _rules(settings).require_route("publish_article").path
+    assert request.url.path.startswith("/api/author/")
+    assert request.url.path != "/main/writer/"
+    assert request.url.params["aid"] == "2503"
+    assert request.url.params["app_name"] == "muye_novel"
+    assert request.headers["Cookie"] == "sessionid=test-session; foo=bar"
+    assert request.headers["X-Secsdk-Csrf-Request"] == "1"
+    assert request.headers["X-Secsdk-Csrf-Version"] == "1.2.22"
+    assert "X-Secsdk-Csrf-Token" not in request.headers
+    assert "body" not in request.headers
+
+
+async def test_fetch_csrf_token_tries_next_route_when_header_is_missing_or_empty(settings):
+    recorder = Recorder(
+        [
+            httpx.Response(200, headers={"x-ware-csrf-token": "0,,0,empty,session"}),
+            httpx.Response(403),
+            httpx.Response(200, headers={"x-ware-csrf-token": "0,recovered-csrf-token-789,86370000,success"}),
+        ]
+    )
+    service = _service(settings, recorder)
+    assert await service.fetch_csrf_token() == "recovered-csrf-token-789"
+    rules = _rules(settings)
+    assert [request.method for request in recorder.requests] == ["HEAD", "HEAD", "HEAD"]
+    assert [request.url.path for request in recorder.requests] == [
+        rules.require_route("publish_article").path,
+        rules.require_route("create_book").path,
+        rules.require_route("new_article").path,
+    ]
+    assert all(request.headers["Cookie"] == "sessionid=test-session; foo=bar" for request in recorder.requests)
+
+
+async def test_fetch_csrf_token_reports_failure_without_echoing_credentials(settings):
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, headers={"x-ware-csrf-token": "0,,0,empty,session"})
+
+    service = FanqieService(
+        settings,
+        _rules(settings),
+        _credentials(),
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(ServiceError) as caught:
+        await service.fetch_csrf_token()
+    assert caught.value.code == "FANQIE_CSRF_FAILED"
+    assert caught.value.retryable is True
+    assert "X-Secsdk-Csrf-Token" in caught.value.message
+    assert "sessionid=test-session" not in caught.value.message
+    assert len(requests) > 1
+    assert all(request.url.path.startswith("/api/author/") for request in requests)
+
+
+async def test_fetch_csrf_token_stops_on_rate_limit(settings):
+    recorder = Recorder([httpx.Response(429)])
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.fetch_csrf_token()
+    assert caught.value.code == "FANQIE_RATE_LIMITED"
+    assert len(recorder.requests) == 1
+
+
+async def test_fetch_csrf_token_maps_network_timeout_to_retryable_failure(settings):
+    recorder = Recorder([httpx.ReadTimeout("timed out")])
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.fetch_csrf_token()
+    assert caught.value.code == "FANQIE_CSRF_FAILED"
+    assert caught.value.retryable is True
+    assert "超时" in caught.value.message
+    assert len(recorder.requests) == 1
+
+
+async def test_fetch_csrf_token_reports_auth_failure_when_every_route_denies(settings):
+    route_count = len(_rules(settings).routes)
+    recorder = Recorder(
+        [httpx.Response(401 if index % 2 == 0 else 403) for index in range(route_count)]
+    )
+    service = _service(settings, recorder)
+    with pytest.raises(ServiceError) as caught:
+        await service.fetch_csrf_token()
+    assert caught.value.code == "FANQIE_AUTH"
+    assert caught.value.needs_attention is True
+    assert len(recorder.requests) == route_count
+    assert "sessionid=test-session" not in caught.value.message

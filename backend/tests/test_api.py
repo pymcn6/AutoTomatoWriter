@@ -1233,6 +1233,14 @@ class StubFanqie:
         self.calls: list[tuple[str, Any]] = []
         self.probe_error: Exception | None = None
         self.list_error: Exception | None = None
+        self.csrf_token = "auto-csrf-token-456"
+        self.csrf_error: Exception | None = None
+
+    async def fetch_csrf_token(self) -> str:
+        self.calls.append(("csrf", None))
+        if self.csrf_error is not None:
+            raise self.csrf_error
+        return self.csrf_token
 
     async def probe(self) -> dict[str, Any]:
         self.calls.append(("probe", None))
@@ -1307,6 +1315,14 @@ def test_fanqie_account_status_credentials_probe_and_queries(
     )
     assert bad_cookie.status_code == 400
     assert error_of(bad_cookie)["code"] == "FANQIE_CREDENTIAL_INVALID"
+    # 中文/NBSP 等非请求头字符必须在输入校验阶段变成 400，不能拖到构造 HTTP 请求时 500。
+    bad_ascii_cookie = client.post(
+        "/api/fanqie/credentials",
+        headers=H,
+        json={"cookie": "sessionid=abc123; note=中\u00a0文", "csrf_token": "csrf-token-123"},
+    )
+    assert bad_ascii_cookie.status_code == 400
+    assert error_of(bad_ascii_cookie)["code"] == "FANQIE_CREDENTIAL_INVALID"
     bad_csrf = client.post(
         "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=abc123; uid=42", "csrf_token": "bad token with spaces"}
     )
@@ -1315,28 +1331,31 @@ def test_fanqie_account_status_credentials_probe_and_queries(
     assert client.get("/api/fanqie/status").json()["configured"] is False
 
     cookie = "sessionid=abc123; uid=42"
-    csrf = "csrf-token-123"
-    saved = client.post(
-        "/api/fanqie/credentials", headers=H, json={"cookie": cookie, "csrf_token": csrf}
-    )
+    saved = client.post("/api/fanqie/credentials", headers=H, json={"cookie": cookie})
     assert saved.status_code == 200, saved.text
     saved_status = saved.json()
     assert saved_status["configured"] is True
-    assert saved_status["last_check_status"] == "untested"
+    assert saved_status["last_check_status"] == "ok"
+    assert saved_status["last_check_message"] == "连接成功，已读取到 3 本作品。"
     assert saved_status["updated_at"].endswith("Z")
-    assert saved_status["last_checked_at"] is None
-    assert "sessionid=abc123" not in saved.text and csrf not in saved.text
+    assert saved_status["last_checked_at"].endswith("Z")
+    assert "sessionid=abc123" not in saved.text and stub.csrf_token not in saved.text
+    # 新建 Cookie 登录会先向 /api/author 申请写令牌，再探测登录状态，全部成功才保存。
+    assert stub.calls == [("csrf", None), ("probe", None)]
 
     # 凭据以密文保存，设置表中不出现明文。
     with client.app.state.session_factory() as db:
         rows = list(db.scalars(select(AppSetting)))
         values = "\n".join(row.value for row in rows)
-        assert "sessionid=abc123" not in values and "csrf-token-123" not in values
+        assert "sessionid=abc123" not in values and stub.csrf_token not in values
         assert any("gAAAA" in row.value for row in rows)
         assert isinstance(client.app.state.fanqie_account, FanqieAccountService)
-        assert client.app.state.fanqie_account.load(db) is not None
+        stored = client.app.state.fanqie_account.load(db)
+        assert stored is not None
+        assert stored.cookie == cookie and stored.csrf_token == stub.csrf_token
 
-    # 探测成功：ok + “连接成功，已读取到 N 本作品。”并顺带读取分类/标签。
+    # 再探测一次：ok + “连接成功，已读取到 N 本作品。”并顺带读取分类/标签。
+    stub.calls.clear()
     probe = client.post("/api/fanqie/probe", headers=H)
     assert probe.status_code == 200, probe.text
     probe_status = probe.json()
@@ -1437,119 +1456,159 @@ def test_fanqie_account_status_credentials_probe_and_queries(
     assert error_of(no_csrf)["code"] == "CSRF_REJECTED"
 
 
-class StubFanqieLogin:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-        self.errors: dict[str, ServiceError] = {}
-
-    async def start(self, db: Any) -> dict[str, Any]:
-        self.calls.append(("start", None))
-        if "start" in self.errors:
-            raise self.errors["start"]
-        return {
-            "login_id": "login-from-stub",
-            "status": "waiting_scan",
-            "qrcode": "data:image/png;base64,AAAA",
-            "instruction": "请使用本人手机扫码，并在手机上确认登录。",
-            "expires_at": "2026-12-26T00:05:00Z",
-            "poll_interval_seconds": 3,
-        }
-
-    async def poll(self, db: Any, login_id: str) -> dict[str, Any]:
-        self.calls.append(("poll", login_id))
-        if "poll" in self.errors:
-            raise self.errors["poll"]
-        return {
-            "login_id": login_id,
-            "status": "connected",
-            "message": "扫码登录成功，凭据已加密保存。",
-            "poll_interval_seconds": 3,
-        }
-
-    async def cancel(self, db: Any) -> dict[str, Any]:
-        self.calls.append(("cancel", None))
-        if "cancel" in self.errors:
-            raise self.errors["cancel"]
-        return {"status": "cancelled", "message": "已取消扫码登录。"}
-
-    def clear_pending(self, db: Any) -> None:
-        self.calls.append(("clear_pending", None))
-
-
-def test_fanqie_qr_login_routes_wire_service_and_require_csrf(
-    api_settings: Settings, fanqie_client: TestClient
+def test_fanqie_cookie_login_failure_keeps_previous_credentials(
+    api_settings: Settings, fanqie_client: TestClient, stub_state
 ) -> None:
     client = fanqie_client
+    stub = stub_state["stub"]
     login(client, api_settings, change=True)
-    stub = StubFanqieLogin()
-    client.app.state.fanqie_login = stub
 
-    for method, path in (
-        ("post", "/api/fanqie/login/start"),
-        ("delete", "/api/fanqie/login"),
-    ):
-        rejected = getattr(client, method)(path)
-        assert rejected.status_code == 403
-        assert error_of(rejected)["code"] == "CSRF_REJECTED"
-    assert stub.calls == []
+    initial = client.post(
+        "/api/fanqie/credentials",
+        headers=H,
+        json={"cookie": "sessionid=old-session; uid=42", "csrf_token": "old-csrf-token"},
+    )
+    assert initial.status_code == 200, initial.text
+    baseline = client.get("/api/fanqie/status").json()
+    with client.app.state.session_factory() as db:
+        before = client.app.state.fanqie_account.load(db)
+        assert before is not None
+        old_cookie, old_csrf = before.cookie, before.csrf_token
 
-    started = client.post("/api/fanqie/login/start", headers=H)
-    assert started.status_code == 200
-    assert started.json() == {
-        "login_id": "login-from-stub",
-        "status": "waiting_scan",
-        "qrcode": "data:image/png;base64,AAAA",
-        "instruction": "请使用本人手机扫码，并在手机上确认登录。",
-        "expires_at": "2026-12-26T00:05:00Z",
-        "poll_interval_seconds": 3,
-    }
-    assert "cookie" not in started.text.lower()
-    assert "csrf" not in started.text.lower()
+    # Cookie 已拿到写令牌但登录验证失败：不保存新的 Cookie，也不破坏旧凭据。
+    stub.calls.clear()
+    stub.probe_error = ServiceError(
+        "FANQIE_AUTH", "登录信息已失效，请重新登录番茄作家后台。", needs_attention=True
+    )
+    rejected = client.post(
+        "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=new-session; uid=43"}
+    )
+    assert rejected.status_code == 401
+    assert error_of(rejected)["code"] == "FANQIE_AUTH"
+    assert "new-session" not in rejected.text
+    assert stub.calls == [("csrf", None), ("probe", None)]
+    assert client.get("/api/fanqie/status").json() == baseline
 
-    polled = client.get("/api/fanqie/login/login-from-stub")
-    assert polled.status_code == 200
-    assert polled.json()["status"] == "connected"
+    # 申请写令牌失败：不保存任何候选凭据。
+    stub.probe_error = None
+    stub.csrf_error = ServiceError("FANQIE_CSRF_FAILED", "未能从番茄自动取得写令牌。", retryable=True)
+    stub.calls.clear()
+    csrf_failed = client.post(
+        "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=new-session; uid=43"}
+    )
+    assert csrf_failed.status_code == 502
+    assert error_of(csrf_failed)["code"] == "FANQIE_CSRF_FAILED"
+    assert stub.calls == [("csrf", None)]
+    assert client.get("/api/fanqie/status").json() == baseline
 
-    cancelled = client.delete("/api/fanqie/login", headers=H)
-    assert cancelled.status_code == 200
-    assert cancelled.json()["status"] == "cancelled"
-    assert stub.calls == [
-        ("start", None),
-        ("poll", "login-from-stub"),
-        ("cancel", None),
-    ]
-
-    # 清除旧凭据时也要丢弃尚未完成的扫码登录。
-    cleared = client.delete("/api/fanqie/credentials", headers=H)
-    assert cleared.status_code == 200
-    assert stub.calls[-1] == ("clear_pending", None)
-
-
-def test_fanqie_qr_login_maps_service_errors(
-    api_settings: Settings, fanqie_client: TestClient
-) -> None:
-    client = fanqie_client
-    login(client, api_settings, change=True)
-    stub = StubFanqieLogin()
-    client.app.state.fanqie_login = stub
-
-    stub.errors["start"] = ServiceError("FANQIE_RATE_LIMITED", "请求过于频繁，请稍后再试。")
-    limited = client.post("/api/fanqie/login/start", headers=H)
+    stub.csrf_error = ServiceError("FANQIE_RATE_LIMITED", "请求过于频繁，请稍后重试。", retryable=True)
+    stub.calls.clear()
+    limited = client.post(
+        "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=new-session; uid=43"}
+    )
     assert limited.status_code == 429
     assert error_of(limited)["code"] == "FANQIE_RATE_LIMITED"
+    assert stub.calls == [("csrf", None)]
 
-    stub.errors["start"] = ServiceError("FANQIE_LOGIN_REPLACED", "登录请求已被替换，请使用最新二维码。")
-    replaced = client.post("/api/fanqie/login/start", headers=H)
-    assert replaced.status_code == 409
-    assert error_of(replaced)["code"] == "FANQIE_LOGIN_REPLACED"
+    stub.csrf_error = ServiceError(
+        "FANQIE_AUTH", "番茄登录状态可能已失效：申请写令牌时被拒绝。", needs_attention=True
+    )
+    stub.calls.clear()
+    csrf_denied = client.post(
+        "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=new-session; uid=43"}
+    )
+    assert csrf_denied.status_code == 401
+    assert error_of(csrf_denied)["code"] == "FANQIE_AUTH"
+    assert stub.calls == [("csrf", None)]
 
-    stub.errors["poll"] = ServiceError("FANQIE_LOGIN_NOT_FOUND", "登录请求不存在或已完成。")
-    missing = client.get("/api/fanqie/login/old-id")
-    assert missing.status_code == 404
-    assert error_of(missing)["code"] == "FANQIE_LOGIN_NOT_FOUND"
+    with client.app.state.session_factory() as db:
+        after = client.app.state.fanqie_account.load(db)
+        assert after is not None
+        assert (after.cookie, after.csrf_token) == (old_cookie, old_csrf)
+        values = "\n".join(row.value for row in db.scalars(select(AppSetting)))
+        assert "new-session" not in values
+    assert client.get("/api/fanqie/status").json() == baseline
 
-    stub.errors.pop("start")
-    stub.errors["cancel"] = ServiceError("FANQIE_LOGIN_NOT_FOUND", "登录请求已失效。")
-    not_found = client.delete("/api/fanqie/login", headers=H)
-    assert not_found.status_code == 404
-    assert error_of(not_found)["code"] == "FANQIE_LOGIN_NOT_FOUND"
+
+def test_fanqie_cookie_login_accepts_manual_csrf_fallback(
+    api_settings: Settings, fanqie_client: TestClient, stub_state
+) -> None:
+    client = fanqie_client
+    stub = stub_state["stub"]
+    login(client, api_settings, change=True)
+
+    cookie = "sessionid=manual-session; uid=7"
+    csrf = "manual-csrf-token-789"
+    stub.calls.clear()
+    saved = client.post(
+        "/api/fanqie/credentials",
+        headers=H,
+        json={"cookie": f"  {cookie}  ", "csrf_token": f"  {csrf}  "},
+    )
+    assert saved.status_code == 200, saved.text
+    # 手动提供写令牌时只校验格式、不再向番茄申请，但仍必须先验证 Cookie。
+    # 保存接口不执行建书/发布来验证写权限，因此这里不把写令牌标记为已验证。
+    assert stub.calls == [("probe", None)]
+    assert saved.json()["last_check_status"] == "ok"
+    assert cookie not in saved.text and csrf not in saved.text
+
+    with client.app.state.session_factory() as db:
+        stored = client.app.state.fanqie_account.load(db)
+        assert stored is not None
+    assert (stored.cookie, stored.csrf_token) == (cookie, csrf)
+
+
+def test_fanqie_cookie_login_is_atomic_when_probe_record_fails(
+    api_settings: Settings, fanqie_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = fanqie_client
+    login(client, api_settings, change=True)
+    initial = client.post(
+        "/api/fanqie/credentials",
+        headers=H,
+        json={"cookie": "sessionid=old-session; uid=42", "csrf_token": "old-csrf-token"},
+    )
+    assert initial.status_code == 200, initial.text
+    baseline = client.get("/api/fanqie/status").json()
+    account = client.app.state.fanqie_account
+
+    def fail_record(*args, **kwargs) -> None:
+        raise RuntimeError("simulated probe-record failure")
+
+    original = account.record_probe
+    monkeypatch.setattr(account, "record_probe", fail_record)
+    with pytest.raises(RuntimeError, match="simulated probe-record failure"):
+        client.post(
+            "/api/fanqie/credentials", headers=H, json={"cookie": "sessionid=new-session; uid=43"}
+        )
+    monkeypatch.setattr(account, "record_probe", original)
+
+    # save(commit=False) 的修改必须随请求会话的回滚一起消失，旧凭据和旧状态原样保留。
+    with client.app.state.session_factory() as db:
+        stored = account.load(db)
+        assert stored is not None and stored.cookie == "sessionid=old-session; uid=42"
+    assert client.get("/api/fanqie/status").json() == baseline
+
+
+def test_fanqie_retired_qr_login_routes_are_gone(
+    api_settings: Settings, fanqie_client: TestClient
+) -> None:
+    login(fanqie_client, api_settings, change=True)
+    assert fanqie_client.post("/api/fanqie/login/start", headers=H).status_code == 404
+    assert fanqie_client.delete("/api/fanqie/login", headers=H).status_code == 404
+
+
+def test_fanqie_startup_discards_legacy_qr_pending(
+    api_settings: Settings, stub_state
+) -> None:
+    factory = lambda rules, creds: stub_state["stub"]  # noqa: E731
+    app = create_app(api_settings, fanqie_factory=factory)
+    with app.state.session_factory() as db:
+        db.add(AppSetting(key="fanqie_login_pending_encrypted", value="gAAAA-legacy-pending"))
+        db.commit()
+    app.state.engine.dispose()
+
+    restarted = create_app(api_settings, fanqie_factory=factory)
+    with restarted.state.session_factory() as db:
+        assert db.get(AppSetting, "fanqie_login_pending_encrypted") is None
+    restarted.state.engine.dispose()

@@ -23,6 +23,18 @@ logger = logging.getLogger("autotomato.fanqie")
 _COOKIE_KEY = "fanqie_cookie_encrypted"
 _CSRF_KEY = "fanqie_csrf_encrypted"
 _UPDATED_KEY = "fanqie_credentials_updated_at"
+_LEGACY_QR_PENDING_KEY = "fanqie_login_pending_encrypted"
+_CSRF_VERSION = "1.2.22"
+_CSRF_TOKEN_ROUTES = (
+    "publish_article",
+    "create_book",
+    "new_article",
+    "book_list",
+    "books_fallback",
+    "categories",
+    "labels",
+    "volumes",
+)
 
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _STRUCTURE_LINE = re.compile(r"^(?:#{1,6}\s+|_{3,}$|-\s{3,}$|\*{3,}$)")
@@ -43,8 +55,15 @@ def normalize_cookie(raw: str) -> str:
     value = re.sub(r";\s*[\r\n]+\s*", "; ", value)
     value = re.sub(r"[\r\n]+", "; ", value)
     value = re.sub(r";(?:\s*;)+", ";", value).strip().strip(";").strip()
-    if len(value) > 12_000 or "\x00" in value or re.search(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", value):
-        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "Cookie 格式不正确：请粘贴浏览器请求头里的单行 Cookie。")
+    if len(value) > 12_000:
+        raise ServiceError("FANQIE_CREDENTIAL_INVALID", "Cookie 格式不正确：内容过长，请粘贴浏览器请求头里的单行 Cookie。")
+    # HTTP 请求标头只能是可见 ASCII（httpx 遇到中文或不可见空白会直接报错）。
+    # 提早在输入校验中拒绝，避免脏输入在构造请求时变成 500。
+    if re.search(r"[^\x20-\x7e]", value):
+        raise ServiceError(
+            "FANQIE_CREDENTIAL_INVALID",
+            "Cookie 格式不正确：只能包含可见 ASCII 字符，请不要包含中文、全角标点或不可见控制字符。",
+        )
     if len(value) < 5 or "=" not in value:
         raise ServiceError("FANQIE_CREDENTIAL_INVALID", "Cookie 格式不正确：没有找到名值对。")
     return value
@@ -95,6 +114,9 @@ class FanqieAccountService:
         set_setting(db, "fanqie_last_checked_at", "")
         set_setting(db, "fanqie_last_check_status", "untested")
         set_setting(db, "fanqie_last_check_message", "登录凭据已保存，尚未检测。")
+        self._purge_legacy_qr_pending(db, commit=False)
+        # 先落成同一事务内的行，后续 record_probe 才能更新这些设置而不是重复插入。
+        db.flush()
         if commit:
             db.commit()
         return self.status(db)
@@ -107,7 +129,20 @@ class FanqieAccountService:
         set_setting(db, "fanqie_last_checked_at", "")
         set_setting(db, "fanqie_last_check_status", "never")
         set_setting(db, "fanqie_last_check_message", "尚未配置番茄账号。")
+        self._purge_legacy_qr_pending(db, commit=False)
         db.commit()
+
+    def _purge_legacy_qr_pending(self, db: Session, *, commit: bool = True) -> None:
+        row = db.get(AppSetting, _LEGACY_QR_PENDING_KEY)
+        if row is not None:
+            db.delete(row)
+        if commit:
+            db.commit()
+
+    def purge_legacy_qr_state(self, db: Session) -> None:
+        """Drop the encrypted session left by the retired QR-login flow."""
+
+        self._purge_legacy_qr_pending(db)
 
     def status(self, db: Session) -> dict[str, Any]:
         configured = bool(get_setting(db, _COOKIE_KEY) and get_setting(db, _CSRF_KEY))
@@ -222,6 +257,84 @@ class FanqieService:
         headers.setdefault("Origin", "https://fanqienovel.com")
         headers.setdefault("Referer", "https://fanqienovel.com/main/writer/")
         return headers
+
+    async def fetch_csrf_token(self) -> str:
+        """Fetch the write token the same way Fanqie's browser SDK does.
+
+        Fanqie's secsdk sends a HEAD request to the protected ``/api/author/``
+        route it is about to call and reads ``x-ware-csrf-token``.  The old
+        login implementation asked ``/main/writer/`` instead; that page does
+        not issue a write token and caused QR login to stop after scanning.
+        """
+
+        paths: list[str] = []
+        for name in _CSRF_TOKEN_ROUTES:
+            route = self.rules.routes.get(name)
+            if route is not None and route.path not in paths:
+                paths.append(route.path)
+        headers = dict(self.rules.headers)
+        headers["Cookie"] = self.credentials.cookie
+        headers["x-secsdk-csrf-request"] = "1"
+        headers["x-secsdk-csrf-version"] = _CSRF_VERSION
+        denied_count = 0
+        answered_count = 0
+        try:
+            async with self._client() as client:
+                for path in paths:
+                    response = await client.request(
+                        "HEAD",
+                        self.rules.base_url.rstrip("/") + path,
+                        params=self.rules.common_params,
+                        headers=headers,
+                    )
+                    if response.status_code == 429:
+                        raise ServiceError(
+                            "FANQIE_RATE_LIMITED",
+                            "番茄接口提示操作过于频繁，请稍后重试。",
+                            retryable=True,
+                        )
+                    if response.status_code in (401, 403):
+                        denied_count += 1
+                        continue
+                    answered_count += 1
+                    if not 200 <= response.status_code < 300:
+                        continue
+                    parts = [
+                        part.strip()
+                        for part in response.headers.get("x-ware-csrf-token", "").split(",")
+                    ]
+                    if len(parts) < 2 or parts[0] != "0" or not parts[1]:
+                        continue
+                    try:
+                        return normalize_csrf_token(parts[1])
+                    except ServiceError:
+                        continue
+        except ServiceError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise ServiceError(
+                "FANQIE_CSRF_FAILED",
+                "申请番茄写令牌超时，请稍后重试；若仍失败，可展开表单中的手动填写项。",
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ServiceError(
+                "FANQIE_CSRF_FAILED",
+                "无法连接番茄申请写令牌，请检查网络后重试；若仍失败，可展开表单中的手动填写项。",
+                retryable=True,
+            ) from exc
+        if denied_count and not answered_count:
+            raise ServiceError(
+                "FANQIE_AUTH",
+                "番茄登录状态可能已失效：申请写令牌时被拒绝。请重新登录番茄作家后台并复制最新 Cookie 后重试。",
+                needs_attention=True,
+            )
+        raise ServiceError(
+            "FANQIE_CSRF_FAILED",
+            "未能从番茄自动取得写令牌。请确认粘贴的是已登录作家后台的完整 Cookie 后重试；"
+            "仍失败时，可展开表单中的手动填写项，粘贴 X-Secsdk-Csrf-Token 的值。",
+            retryable=True,
+        )
 
     @staticmethod
     def _payload_value(value: Any) -> str:

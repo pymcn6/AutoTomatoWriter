@@ -29,7 +29,7 @@ AutoTomatoWriter 的整合代码以 MIT 许可发布。以下项目提供方法�
 - 作者：[fysh1010](https://github.com/fysh1010)
 - 来源：https://github.com/fysh1010/mcp-server-fanqie
 - 许可：MIT，Copyright (c) 2026 fysh1010
-- 使用方式：参考其公开的番茄扫码登录流程、会话校验与跳转约束，本站用 Python 独立实现扫码登录和写令牌获取，没有打包对方源码。原许可全文保存在 `backend/upstream/fanqie-login/LICENSE`。
+- 使用方式：参考其公开的番茄写令牌获取与会话校验方式，本站用 Python 独立实现 Cookie 登录后的写令牌申请与登录探测，没有打包对方源码。原许可全文保存在 `backend/upstream/fanqie-login/LICENSE`。
 
 ## 运行依赖
 

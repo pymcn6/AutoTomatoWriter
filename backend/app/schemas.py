@@ -186,10 +186,10 @@ class RoutesPut(BaseModel):
 
 
 class FanqieCredentialsIn(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 
     cookie: str = Field(min_length=1, max_length=20000)
-    csrf_token: str = Field(min_length=1, max_length=4000)
+    csrf_token: str | None = Field(default=None, max_length=4000)
 
 
 def normalize_model_input(
