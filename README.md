@@ -6,7 +6,9 @@
 
 ![番茄写作台工作台界面](docs/screenshots/dashboard.png)
 
-截图使用内置 mock 模型演示，不代表真实模型或番茄账号的生成效果。
+![番茄账号扫码登录界面](docs/screenshots/fanqie-login.png)
+
+截图中的书籍和任务使用内置 mock 数据；扫码登录页不包含有效二维码。
 
 ## 能做什么
 
