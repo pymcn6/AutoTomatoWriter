@@ -15,11 +15,13 @@ docker compose exec app cat /data/initial-access-code.txt
 
 默认映射 `18080` 到容器 `8000`。记得在云安全组和主机防火墙放行该端口。打开 `http://服务器 IP:18080`，用初始授权码登录并立即改密。
 
+需要从已发布镜像启动时，把 `.env` 中的 `ATW_IMAGE_TAG` 设为 [Releases](https://github.com/pymcn6/AutoTomatoWriter/releases) 中的版本号，再执行 `docker compose pull && docker compose up -d`。镜像位于 `ghcr.io/pymcn6/autotomatorwriter`，支持 `linux/amd64` 和 `linux/arm64`。
+
 只运行一个应用副本。SQLite 和工作文件都放在一个卷里，多副本同时写会损坏任务状态。
 
 ## 公网与 HTTPS
 
-默认仅 HTTP。访问码、会话 Cookie 和书稿在公网上是明文，只有在你接受这一风险时才直接公开端口。更稳妥的方式是让 18080 只监听回环地址，用 Nginx 或 Caddy 对它反向代理并配置证书，再把 `.env` 中的 `ATW_COOKIE_SECURE` 改成 `true` 后重建。代理层还应限制请求体大小并设置访问日志保留策略。
+默认仅 HTTP，监听 `0.0.0.0:18080`。访问码、会话 Cookie 和书稿在公网上是明文，只有在你接受这一风险时才直接公开端口。更稳妥的方式是在 `.env` 设置 `ATW_BIND_ADDR=127.0.0.1`、`ATW_PORT=56704`（端口可自定），用 Nginx、Caddy 或带 HTTPS 的 EdgeOne 对它反向代理，再把 `ATW_COOKIE_SECURE` 改成 `true` 后重建。代理层还应限制请求体大小并设置访问日志保留策略。
 
 本项目没有内置 TLS 自动签发。即使启用 HTTPS，也不要在公开页面展示 Cookie 或 API Key；界面从不会回填这些值。
 
@@ -27,7 +29,9 @@ docker compose exec app cat /data/initial-access-code.txt
 
 | 变量 | 说明 |
 | --- | --- |
+| `ATW_BIND_ADDR` | 宿主机监听地址，默认 `0.0.0.0`；反向代理部署用 `127.0.0.1` |
 | `ATW_PORT` | 宿主机发布端口 |
+| `ATW_IMAGE_TAG` | GHCR 镜像标签，例如 `v1.0.0` 或 `latest` |
 | `ATW_RULE_FEED_URL` | 规则 JSON 的 HTTPS 地址 |
 | `ATW_RULE_REFRESH_HOURS` | 自动检查小时数，`0` 关闭 |
 | `ATW_WORKER_ENABLED` | 是否处理队列 |
@@ -42,7 +46,7 @@ docker compose exec app cat /data/initial-access-code.txt
 ```bash
 docker compose logs -f app
 docker inspect --format '{{.State.Health.Status}}' autotomato-writer
-curl http://127.0.0.1:18080/api/health
+curl http://127.0.0.1:18080/api/health   # 端口换成 ATW_PORT 的值
 ```
 
 日志可能显示任务错误摘要，不会显示 Cookie、API Key 或正文全文。不要把完整环境或数据卷发给别人。

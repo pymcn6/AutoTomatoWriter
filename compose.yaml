@@ -5,11 +5,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: autotomato-writer:local
+    image: ghcr.io/pymcn6/autotomatorwriter:${ATW_IMAGE_TAG:-latest}
     container_name: autotomato-writer
     restart: unless-stopped
     ports:
-      - "${ATW_PORT:-18080}:8000"
+      - "${ATW_BIND_ADDR:-0.0.0.0}:${ATW_PORT:-18080}:8000"
     environment:
       ATW_DATA_DIR: /data
       ATW_DATABASE_URL: sqlite:////data/autotomato.db

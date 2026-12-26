@@ -1,14 +1,18 @@
 # AutoTomatoWriter
 
+[![Release](https://img.shields.io/github/v/release/pymcn6/AutoTomatoWriter)](https://github.com/pymcn6/AutoTomatoWriter/releases)
+
 把 [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill) 的写书流程与番茄小说作者后台放进同一个网站：配置书籍、模型和番茄登录态，交给任务去规划、写作、检查字数并上传。
 
 项目提供完整源码、测试和 Docker Compose。默认单管理员、SQLite、直接 HTTP 提供服务。
+
+线上实例：<https://writer.pym.plus>
 
 ![番茄写作台工作台界面](docs/screenshots/dashboard.png)
 
 ![番茄账号扫码登录界面](docs/screenshots/fanqie-login.png)
 
-截图中的书籍和任务使用内置 mock 数据；扫码登录页不包含有效二维码。
+界面截图使用内置测试数据；扫码登录页不包含有效二维码。
 
 ## 能做什么
 
@@ -32,6 +36,15 @@ docker compose exec app cat /data/initial-access-code.txt
 ```
 
 打开 `http://服务器地址:18080`，输入上一步的随机初始授权码，按提示改成自己的访问码。初始码只在首次初始化时生成；改密后文件会删除。
+
+也可以直接使用已发布的镜像。把 `.env` 中的 `ATW_IMAGE_TAG` 设为 [Releases](https://github.com/pymcn6/AutoTomatoWriter/releases) 里的版本号，然后执行：
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+镜像地址为 `ghcr.io/pymcn6/autotomatorwriter`，同时提供 `linux/amd64` 与 `linux/arm64`。推送 `main` 或 `v*` 标签时，GitHub Actions 会自动构建并推送。
 
 推荐顺序：
 
@@ -67,7 +80,9 @@ Compose 会读取项目根目录的 `.env`。常用变量：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `ATW_BIND_ADDR` | `0.0.0.0` | 宿主机监听地址，反向代理部署可设为 `127.0.0.1` |
 | `ATW_PORT` | `18080` | 宿主机端口 |
+| `ATW_IMAGE_TAG` | `latest` | GHCR 镜像标签，生产部署建议固定版本号 |
 | `ATW_RULE_FEED_URL` | 本仓库 `main` 分支的 `rules/fanqie.json`（jsDelivr 镜像） | 规则更新源 |
 | `ATW_RULE_REFRESH_HOURS` | `24` | 自动检查间隔，设为 `0` 可关闭定时拉取 |
 | `ATW_WORKER_ENABLED` | `true` | 是否运行写作与发布队列 |
