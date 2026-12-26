@@ -15,11 +15,13 @@ from ..deps import get_app_settings, get_db, require_ready_principal
 from ..errors import ApiError
 from ..models import (
     PLAN_INPUT_FIELDS,
+    PLAN_WORD_COUNT_FIELDS,
     Book,
     Chapter,
     Job,
     JobEvent,
     Publication,
+    plan_input_digest,
     plan_is_current,
     utcnow,
 )
@@ -53,15 +55,16 @@ def _job_or_404(db: Session, job_id: int) -> Job:
     return job
 
 
-def _has_active_job(db: Session, book_id: int) -> bool:
-    return (
-        db.scalar(
-            select(Job.id)
-            .where(Job.book_id == book_id, Job.status.in_(ACTIVE_JOB_STATUSES))
-            .limit(1)
-        )
-        is not None
+def _active_job(db: Session, book_id: int) -> Job | None:
+    return db.scalar(
+        select(Job)
+        .where(Job.book_id == book_id, Job.status.in_(ACTIVE_JOB_STATUSES))
+        .limit(1)
     )
+
+
+def _has_active_job(db: Session, book_id: int) -> bool:
+    return _active_job(db, book_id) is not None
 
 
 def _ensure_no_active_job(db: Session, book: Book) -> None:
@@ -203,7 +206,9 @@ def update_book(
 ) -> dict:
     begin_write(db)
     book = _book_or_404(db, book_id)
-    _ensure_no_active_job(db, book)
+    active_job = _active_job(db, book.id)
+    if active_job is not None and active_job.status != "paused":
+        _ensure_no_active_job(db, book)
     fields = {
         key: value
         for key, value in payload.model_dump(exclude_unset=True).items()
@@ -253,11 +258,54 @@ def update_book(
         key in fields and getattr(book, key) != fields[key]
         for key in PLAN_INPUT_FIELDS
     )
-    _ensure_no_patch_blocking_publication(db, book, content_change=content_change)
+    changed_plan_fields = {
+        key
+        for key in PLAN_INPUT_FIELDS
+        if key in fields and getattr(book, key) != fields[key]
+    }
+    publication_content_change = content_change
+    if active_job is not None:
+        # 只有稳定暂停（不是运行中等待落检查点）才允许编辑。运行中的请求
+        # 可能仍在写入章节；先完成暂停，HTTP 会返回明确的 JOB_ACTIVE。
+        locked_fields = changed_plan_fields - set(PLAN_WORD_COUNT_FIELDS)
+        if locked_fields:
+            raise ApiError(
+                409,
+                "PLAN_LOCKED_WHILE_PAUSED",
+                "任务已暂停且已有写作规划，不能修改会影响大纲和已写正文的设定"
+                "（书名、简介、类型、读者频向、设定、总章数、签约方式等）。"
+                "可以调整每章字数、自动发布或平台分类、标签和主角名；"
+                "如需大改故事设定，请保留已写内容并新建作品。",
+            )
+        # 篇幅是后续写作参数，不会改写已发布正文的结构或设定；即使已有
+        # 远端发布记录，暂停时仍可调整。其他规划字段在上方已被拒绝。
+        publication_content_change = bool(locked_fields)
+    _ensure_no_patch_blocking_publication(
+        db, book, content_change=publication_content_change
+    )
+    previous_plan_hash = book.plan_input_hash
+    previous_plan_current = plan_is_current(book)
     for key, value in fields.items():
         setattr(book, key, value)
     if content_change:
-        _invalidate_book_content(db, book)
+        if active_job is not None:
+            # 暂停编辑只放行 PLAN_WORD_COUNT_FIELDS。字数上下限是后续写作
+            # 提示词和字数校验使用的运行时参数，大纲、人物、章数均未变。
+            # 把仍然有效的原规划明确重锚到新篇幅设置，保留已有章节和审批；
+            # 若进入编辑前摘要就已失效，则不作重锚，继续交给正常安全栅栏。
+            if previous_plan_current and book.plan_approved:
+                new_hash = plan_input_digest(book)
+                book.plan_input_hash = new_hash
+                if (
+                    active_job.plan_approved
+                    and active_job.plan_input_hash == previous_plan_hash
+                ):
+                    active_job.plan_input_hash = new_hash
+        else:
+            _invalidate_book_content(db, book)
+    if active_job is not None and "auto_publish" in fields:
+        # 自动发布沿用任务快照；暂停期间修改后要让恢复执行立即采用新值。
+        active_job.auto_publish = bool(fields["auto_publish"])
     book.updated_at = utcnow()
     db.commit()
     db.refresh(book)

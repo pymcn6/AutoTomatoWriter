@@ -46,6 +46,9 @@ PLAN_INPUT_FIELDS = (
     "target_words_per_chapter",
     "sign_pattern",
 )
+# 已批准规划生成后，作者仍可在任务暂停时调整这两项。它们只约束后续写作的
+# 篇幅，不改变大纲的章数、人物或剧情；不能据此删除已写章节。
+PLAN_WORD_COUNT_FIELDS = ("min_words_per_chapter", "target_words_per_chapter")
 PLAN_DIGEST_VERSION = "atw-plan-v1"
 
 

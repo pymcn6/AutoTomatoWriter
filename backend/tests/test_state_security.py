@@ -213,7 +213,171 @@ def test_worker_rejects_old_plan_and_chapters_after_unmediated_shrink(tmp_path: 
             assert row.plan_approved is False
             assert db.scalars(select(Chapter).where(Chapter.book_id == book_id)).all() == []
             assert db.get(Publication, publication_id) is None
-        assert world.calls == []
+    assert world.calls == []
+
+
+def test_paused_job_allows_safe_save_changes_without_losing_written_chapter(
+    tmp_path: Path,
+) -> None:
+    settings = tw.make_settings(tmp_path)
+    app = build_disabled(settings)
+    with TestClient(app) as client:
+        tw.login(client, settings)
+        book = tw.create_book(
+            client, title="暂停保存测试", total_chapters=3, auto_publish=True
+        )
+        book_id = book["id"]
+        old_hash, chapter_ids = seed_current_plan(app, book_id, 3)
+        with app.state.session_factory() as db:
+            row = db.get(Book, book_id)
+            assert row is not None
+            row.status = "paused"
+            # 已经发布过正文也不会阻止暂停时调整后续篇幅参数。
+            row.fanqie_book_id = "remote-book-keeps-published-chapters"
+            job = Job(
+                book_id=book_id,
+                status="paused",
+                plan_approved=True,
+                plan_input_hash=old_hash,
+                auto_publish=True,
+                current_chapter=1,
+                current_stage="已暂停",
+            )
+            db.add(job)
+            db.commit()
+            job_id = job.id
+
+        # 会影响已批准规划结构的字段不能借暂停绕过版本栅栏，且失败请求零写入。
+        for locked_change in (
+            {"title": "新标题仍保留旧章节"},
+            {"total_chapters": 4},
+            {"sign_pattern": "0"},
+            {"extra_notes": "暂停时补写设定"},
+        ):
+            blocked = client.patch(
+                f"/api/books/{book_id}", headers=tw.H, json=locked_change
+            )
+            assert blocked.status_code == 409, blocked.text
+            assert tw.error_of(blocked)["code"] == "PLAN_LOCKED_WHILE_PAUSED"
+        with app.state.session_factory() as db:
+            row = db.get(Book, book_id)
+            job = db.get(Job, job_id)
+            assert row is not None and job is not None
+            assert row.title == "暂停保存测试" and row.total_chapters == 3
+            assert row.sign_pattern == "1" and row.extra_notes == ""
+            assert row.plan_input_hash == old_hash and row.plan_approved is True
+            assert job.plan_approved is True and job.plan_input_hash == old_hash
+            assert db.scalars(
+                select(Chapter).where(Chapter.book_id == book_id)
+            ).all()
+
+        # 与生产场景相同的整表提交：只改了每章最低字数和平台发布信息（其余
+        # 规划字段随全量表单回传但值未变）。暂停中应保存成功并保留首章。
+        payload = {
+            "title": "暂停保存测试",
+            "total_chapters": 3,
+            "sign_pattern": "1",
+            "min_words_per_chapter": 800,
+            "auto_publish": False,
+            "platform_category_id": "751",
+            "platform_category_name": "悬疑灵异",
+            "platform_labels": [
+                {
+                    "id": "1001",
+                    "name": "灵气复苏",
+                    "group_id": "4",
+                    "group_name": "情节",
+                },
+                {
+                    "id": "1002",
+                    "name": "规则怪谈",
+                    "group_id": "2",
+                    "group_name": "世界观",
+                },
+            ],
+            "platform_protagonist_1": "林浙",
+            "platform_protagonist_2": "",
+        }
+        saved = client.patch(f"/api/books/{book_id}", headers=tw.H, json=payload)
+        assert saved.status_code == 200, saved.text
+        detail = saved.json()
+        assert detail["status"] == "paused"
+        assert detail["min_words_per_chapter"] == 800
+        assert detail["auto_publish"] is False
+        assert detail["platform_category_id"] == "751"
+        assert detail["platform_category_name"] == "悬疑灵异"
+        assert [item["name"] for item in detail["platform_labels"]] == [
+            "灵气复苏",
+            "规则怪谈",
+        ]
+        assert detail["platform_protagonist_1"] == "林浙"
+        assert detail["platform_protagonist_2"] == ""
+        assert detail["plan_approved"] is True
+        assert [chapter["chapter_number"] for chapter in detail["chapters"]] == [
+            1,
+            2,
+            3,
+        ]
+
+        with app.state.session_factory() as db:
+            row = db.get(Book, book_id)
+            job = db.get(Job, job_id)
+            assert row is not None and job is not None
+            new_hash = plan_input_digest(row)
+            assert new_hash != old_hash
+            assert row.plan_input_hash == new_hash
+            assert row.plan_approved is True and row.outline_json is not None
+            assert job.status == "paused" and job.auto_publish is False
+            assert job.plan_approved is True and job.plan_input_hash == new_hash
+            chapters = db.scalars(
+                select(Chapter)
+                .where(Chapter.book_id == book_id)
+                .order_by(Chapter.chapter_number.asc())
+            ).all()
+            assert [chapter.id for chapter in chapters] == chapter_ids
+            assert chapters[0].status == "completed"
+            assert "旧设定第1章正文" in (chapters[0].content_md or "")
+            assert db.scalars(
+                select(Publication).where(Publication.book_id == book_id)
+            ).all() == []
+
+        # 纯平台信息修改无需再次重锚，也不能改变规划或章节。
+        label_only = client.patch(
+            f"/api/books/{book_id}",
+            headers=tw.H,
+            json={
+                "platform_labels": [
+                    {"id": "1001", "name": "灵气复苏", "group_id": "4"}
+                ]
+            },
+        )
+        assert label_only.status_code == 200, label_only.text
+        with app.state.session_factory() as db:
+            row = db.get(Book, book_id)
+            job = db.get(Job, job_id)
+            assert row is not None and job is not None
+            assert row.plan_input_hash == new_hash and row.plan_approved is True
+            assert job.plan_input_hash == new_hash and job.plan_approved is True
+            assert len(row.chapters) == 3
+
+        # 继续后立即恢复活动任务写栅栏；后台领取任务必须沿用已重锚的审批，
+        # 而不是把刚保存的篇幅调整当作设定变更而重新规划或停成待处理。
+        resumed = client.post(f"/api/jobs/{job_id}/resume", headers=tw.H)
+        assert resumed.status_code == 200 and resumed.json()["status"] == "queued"
+        while_running = client.patch(
+            f"/api/books/{book_id}", headers=tw.H, json={"auto_publish": True}
+        )
+        assert while_running.status_code == 409
+        assert tw.error_of(while_running)["code"] == "JOB_ACTIVE"
+        assert app.state.worker._claim_next_job() == job_id
+        with app.state.session_factory() as db:
+            row = db.get(Book, book_id)
+            job = db.get(Job, job_id)
+            assert row is not None and job is not None
+            assert job.status == "running" and job.plan_approved is True
+            assert job.plan_input_hash == new_hash
+            assert row.plan_input_hash == new_hash and row.plan_approved is True
+            assert row.status == "writing" and len(row.chapters) == 3
 
 
 def test_delete_book_rejects_queued_publishing_and_uncertain_publications(
