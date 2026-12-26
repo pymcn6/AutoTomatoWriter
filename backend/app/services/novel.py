@@ -211,36 +211,31 @@ def chinese_chapter_number(number: int) -> str:
 
 
 def chapter_heading(chapter_number: int, title: str) -> str:
-    """返回章节正文使用的规范首行，例如“第一百零一章 旧信”。"""
+    """返回内部书稿的一级章题，例如“第一百零一章 旧信”。"""
 
     number = int(chapter_number)
     cleaned = clean_title(title, number)
     return f"第{chinese_chapter_number(number)}章 {cleaned}".rstrip()
 
 
-def _without_leading_chapter_headings(text: str) -> str:
-    lines = (
+def strip_leading_chapter_headings(text: str) -> str:
+    """移除正文开头误写的旧章题；公开正文与模型输出规范化共用。"""
+
+    normalized = (
         text.replace("\r\n", "\n")
         .replace("\r", "\n")
         .lstrip("\ufeff")
-        .strip()
-        .split("\n")
     )
-    while lines:
-        first = lines[0].strip()
-        if not first or _CHAPTER_HEADING_LINE.fullmatch(first):
-            lines.pop(0)
-            continue
-        break
-    return "\n".join(lines).strip()
-
-
-def with_chapter_heading(text: str, chapter_number: int, title: str) -> str:
-    """为正文补齐规范首行，并替换模型前一次生成的不同章题写法。"""
-
-    rest = _without_leading_chapter_headings(text)
-    heading = chapter_heading(chapter_number, title)
-    return f"{heading}\n\n{rest}".rstrip()
+    lines = normalized.split("\n")
+    first = next((index for index, line in enumerate(lines) if line.strip()), None)
+    if first is None or not _CHAPTER_HEADING_LINE.fullmatch(lines[first].strip()):
+        return text
+    cursor = first + 1
+    while cursor < len(lines) and (
+        not lines[cursor].strip() or _CHAPTER_HEADING_LINE.fullmatch(lines[cursor].strip())
+    ):
+        cursor += 1
+    return "\n".join(lines[cursor:]).strip()
 
 
 def load_json_object(text: str) -> dict[str, Any]:
@@ -478,9 +473,9 @@ def render_foreshadowing(plan: StoryPlan) -> str:
 
 def render_chapter(draft: DraftPayload, chapter_number: int, title: str) -> str:
     heading = chapter_heading(chapter_number, title)
-    # AI 返回的 opening 也必须带标题；存储层保留该规范首行，展示层由唯一的一级
-    # 标题呈现，避免在 Markdown 与正文中重复两次。
-    opening_source = _without_leading_chapter_headings(draft.opening)
+    # 章题只属于内部书稿的一级标题和番茄的 title 字段。模型或旧稿若在开头
+    # 误写了章题，在渲染书稿时清除，绝不把第二份章题带入公开正文。
+    opening_source = strip_leading_chapter_headings(draft.opening).strip()
     opening = "\n".join(
         f"> {line.strip()}" if line.strip() else ">" for line in opening_source.splitlines()
     )
@@ -574,9 +569,18 @@ def book_title_for_platform(title: str) -> str:
     return re.sub(r"\s+", "", title).strip("《》\"'“”")[:15]
 
 
-def chapter_title_for_platform(title: str) -> str:
-    value = clean_title(title).strip()
-    return value[:30]
+def chapter_title_for_platform(chapter_number: int, title: str) -> str:
+    """生成番茄独立的章节标题字段，始终保留章号并限制为 30 个字符。"""
+
+    number = int(chapter_number)
+    prefix = f"第{chinese_chapter_number(number)}章"
+    cleaned = clean_title(title, number)
+    if not cleaned:
+        return prefix[:30]
+    available = 30 - len(prefix) - 1
+    if available < 2:
+        return prefix[:30]
+    return f"{prefix} {cleaned[:available].rstrip(' -—_:：')}"[:30]
 
 
 def sign_pattern_label(value: int) -> str:

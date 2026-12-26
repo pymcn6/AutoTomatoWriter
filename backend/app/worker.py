@@ -43,13 +43,12 @@ from .services.novel import (
     DraftPayload,
     DraftRevision,
     book_title_for_platform,
-    chapter_heading,
     chapter_relative_path,
     chapter_title_for_platform,
-    with_chapter_heading,
     clean_title,
     parse_model,
     render_chapter,
+    strip_leading_chapter_headings,
     summary_to_row,
     write_json_atomic,
 )
@@ -82,17 +81,16 @@ _UNCERTAIN_CREATE_CODES = {
 
 def build_publication(book: Book, chapter: Chapter, *, job_id: int | None = None) -> Publication:
     """为已写完的章节生成发布快照，供后台发布器与手动发布接口共用。"""
-    plain = chapter_markdown_to_plain_text(chapter.content_md or "")
-    # 兼容本次升级前已保存、尚未发布的章节；新正文的转化结果已带同一首行，
-    # 此处会去重后只保留规范标题。已发布的远端章节不会被改写。
-    heading = chapter_heading(chapter.chapter_number, chapter.title)
-    if plain != heading and not plain.startswith(f"{heading}\n"):
-        plain = with_chapter_heading(plain, chapter.chapter_number, chapter.title)
+    # 书稿模板的 H1 只供站内阅读；公开正文不得带章题。已有旧稿可能在引子
+    # 内容中误写过章题，转换后统一清除开头残留，重试发布也必须得到相同正文。
+    plain = strip_leading_chapter_headings(
+        chapter_markdown_to_plain_text(chapter.content_md or "")
+    )
     return Publication(
         book_id=book.id,
         chapter_id=chapter.id,
         platform="fanqie",
-        title=chapter_title_for_platform(chapter.title),
+        title=chapter_title_for_platform(chapter.chapter_number, chapter.title),
         content_text=plain,
         content_html=plain_text_to_html(plain),
         status="queued",
@@ -1227,14 +1225,9 @@ class JobWorker:
             if result is None:
                 raise ServiceError("MODEL_NOT_CONFIGURED", "尚未配置正文模型。")
             try:
-                parsed_draft = cast(
+                draft = cast(
                     DraftPayload,
                     parse_model(DraftPayload, result.text, context=f"第{number}章初稿"),
-                )
-                draft = parsed_draft.model_copy(
-                    update={
-                        "opening": with_chapter_heading(parsed_draft.opening, number, chapter_title)
-                    }
                 )
                 break
             except ServiceError as exc:
@@ -1361,16 +1354,9 @@ class JobWorker:
                 if result is None:
                     raise ServiceError("MODEL_NOT_CONFIGURED", "尚未配置可用于修订的模型。")
                 try:
-                    parsed_revision = cast(
+                    revision_model = cast(
                         DraftRevision,
                         parse_model(DraftRevision, result.text, context=f"第{number}章修订稿"),
-                    )
-                    revision_model = parsed_revision.model_copy(
-                        update={
-                            "opening": with_chapter_heading(
-                                parsed_revision.opening, number, chapter_title
-                            )
-                        }
                     )
                     break
                 except ServiceError as exc:
@@ -1542,14 +1528,7 @@ class JobWorker:
                     DraftRevision,
                     parse_model(DraftRevision, result.text, context=f"第{number}章自然叙事审校稿"),
                 )
-                polished = parsed_polished.model_copy(
-                    update={
-                        "notes": original_notes,
-                        "opening": with_chapter_heading(
-                            parsed_polished.opening, number, chapter_title
-                        ),
-                    }
-                )
+                polished = parsed_polished.model_copy(update={"notes": original_notes})
                 break
             except ServiceError as exc:
                 last_error = str(exc.message).replace("\n", " ")[:300]
