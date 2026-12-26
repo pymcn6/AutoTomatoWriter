@@ -24,6 +24,13 @@ AutoTomatoWriter 的整合代码以 MIT 许可发布。以下项目提供方法�
 
 这些方法项目没有作为运行时代码打包。
 
+## mcp-server-fanqie
+
+- 作者：[fysh1010](https://github.com/fysh1010)
+- 来源：https://github.com/fysh1010/mcp-server-fanqie
+- 许可：MIT，Copyright (c) 2026 fysh1010
+- 使用方式：参考其公开的番茄扫码登录流程、会话校验与跳转约束，本站用 Python 独立实现扫码登录和写令牌获取，没有打包对方源码。原许可全文保存在 `backend/upstream/fanqie-login/LICENSE`。
+
 ## 运行依赖
 
 Python 与 Node 运行依赖的许可随各自软件包分发，见 `backend/requirements.txt` 与 `frontend/package.json`。

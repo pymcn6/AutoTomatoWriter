@@ -19,6 +19,10 @@ router = APIRouter(
 
 
 def _map_error(exc: ServiceError) -> ApiError:
+    if exc.code == "FANQIE_LOGIN_NOT_FOUND":
+        return ApiError(404, exc.code, exc.message)
+    if exc.code == "FANQIE_LOGIN_REPLACED":
+        return ApiError(409, exc.code, exc.message)
     if exc.code == "FANQIE_NOT_CONFIGURED":
         return ApiError(409, "FANQIE_NOT_CONFIGURED", exc.message)
     if exc.code == "FANQIE_AUTH":
@@ -49,7 +53,7 @@ def _runtime_service(request: Request, db: Session) -> FanqieService:
         raise ApiError(
             409,
             "FANQIE_NOT_CONFIGURED",
-            "尚未配置番茄账号 Cookie，请先在“番茄账号”页面保存凭据并检测连接。",
+            "尚未扫码登录番茄账号，请先在“番茄账号”页面完成扫码登录。",
         )
     rule_service = request.app.state.rule_service
     _, rules = rule_service.current(db)
@@ -89,6 +93,41 @@ def fanqie_status(
     return _status_payload(request.app.state.fanqie_account, db)
 
 
+@router.post("/login/start")
+async def start_fanqie_login(
+    request: Request, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    login = request.app.state.fanqie_login
+    try:
+        return await login.start(db)
+    except ServiceError as exc:
+        db.rollback()
+        raise _map_error(exc) from exc
+
+
+@router.get("/login/{login_id}")
+async def poll_fanqie_login(
+    login_id: str, request: Request, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    login = request.app.state.fanqie_login
+    try:
+        return await login.poll(db, login_id)
+    except ServiceError as exc:
+        db.rollback()
+        raise _map_error(exc) from exc
+
+
+@router.delete("/login")
+async def cancel_fanqie_login(request: Request) -> dict[str, Any]:
+    login = request.app.state.fanqie_login
+    with request.app.state.session_factory() as db:
+        try:
+            return await login.cancel(db)
+        except ServiceError as exc:
+            db.rollback()
+            raise _map_error(exc) from exc
+
+
 @router.post("/credentials")
 def save_fanqie_credentials(
     payload: FanqieCredentialsIn,
@@ -110,6 +149,7 @@ def clear_fanqie_credentials(
 ) -> dict[str, Any]:
     account: FanqieAccountService = request.app.state.fanqie_account
     account.clear(db)
+    request.app.state.fanqie_login.clear_pending(db)
     return _status_payload(account, db)
 
 

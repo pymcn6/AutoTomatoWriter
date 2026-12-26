@@ -78,7 +78,14 @@ class FanqieAccountService:
             return None
         return FanqieCredentials(cookie=cookie, csrf_token=csrf)
 
-    def save(self, db: Session, *, cookie: str, csrf_token: str) -> dict[str, Any]:
+    def save(
+        self,
+        db: Session,
+        *,
+        cookie: str,
+        csrf_token: str,
+        commit: bool = True,
+    ) -> dict[str, Any]:
         clean_cookie = normalize_cookie(cookie)
         clean_csrf = normalize_csrf_token(csrf_token)
         now = utcnow().isoformat()
@@ -87,8 +94,9 @@ class FanqieAccountService:
         set_setting(db, _UPDATED_KEY, now)
         set_setting(db, "fanqie_last_checked_at", "")
         set_setting(db, "fanqie_last_check_status", "untested")
-        set_setting(db, "fanqie_last_check_message", "凭据已保存，尚未检测。")
-        db.commit()
+        set_setting(db, "fanqie_last_check_message", "登录凭据已保存，尚未检测。")
+        if commit:
+            db.commit()
         return self.status(db)
 
     def clear(self, db: Session) -> None:
@@ -98,7 +106,7 @@ class FanqieAccountService:
                 db.delete(row)
         set_setting(db, "fanqie_last_checked_at", "")
         set_setting(db, "fanqie_last_check_status", "never")
-        set_setting(db, "fanqie_last_check_message", "尚未配置番茄 Cookie。")
+        set_setting(db, "fanqie_last_check_message", "尚未配置番茄账号。")
         db.commit()
 
     def status(self, db: Session) -> dict[str, Any]:
@@ -109,7 +117,7 @@ class FanqieAccountService:
             "last_checked_at": get_setting(db, "fanqie_last_checked_at") or None,
             "last_check_status": get_setting(db, "fanqie_last_check_status", "never"),
             "last_check_message": get_setting(db, "fanqie_last_check_message")
-            or ("已保存凭据，尚未检测。" if configured else "尚未配置番茄 Cookie。"),
+            or ("登录凭据已保存，尚未检测。" if configured else "尚未配置番茄账号。"),
         }
 
     def record_probe(self, db: Session, *, status: str, message: str) -> None:

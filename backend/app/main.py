@@ -20,6 +20,7 @@ from .routers import auth, books, fanqie, health, models, publications, rules
 from .rules import RuleService, rule_refresh_loop
 from .security import LoginThrottle
 from .services.fanqie import FanqieAccountService, FanqieService
+from .services.fanqie_login import FanqieLoginService
 from .services.llm import LLMService
 from .services.workspaces import WorkspaceService
 from .worker import JobWorker
@@ -171,6 +172,7 @@ def create_app(
     session_factory = make_session_factory(engine)
     rule_service = RuleService(settings)
     fanqie_account = FanqieAccountService(settings)
+    fanqie_login = FanqieLoginService(settings, fanqie_account)
     workspace_service = WorkspaceService(settings)
     llm = llm_service or LLMService(settings)
     if word_count_service is not None:
@@ -194,6 +196,7 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.rule_service = rule_service
     app.state.fanqie_account = fanqie_account
+    app.state.fanqie_login = fanqie_login
     app.state.workspace_service = workspace_service
     app.state.llm_service = llm
     app.state.fanqie_factory = factory

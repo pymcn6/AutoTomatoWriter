@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ArrowClockwise, ArrowUpRight, Trash } from "@phosphor-icons/react";
+import { useCallback, useEffect, useState } from "react";
+import { ArrowClockwise, ArrowUpRight, QrCode, Trash } from "@phosphor-icons/react";
 import {
   api,
   getErrorMessage,
   isAbortError,
   type FanqieCheckStatus,
+  type FanqieLoginStatus,
+  type FanqieQrLogin,
   type FanqieStatus,
 } from "../api";
 import {
@@ -14,13 +16,12 @@ import {
   Card,
   Dialog,
   ErrorState,
-  Field,
   LoadingBlock,
   PageHeader,
   SectionTitle,
   useToast,
 } from "../ui";
-import { fanqieCheckMeta, formatDateTime } from "../utils";
+import { fanqieCheckMeta, fanqieLoginMeta, formatDateTime } from "../utils";
 
 interface ProbeRecord {
   key: string;
@@ -30,6 +31,12 @@ interface ProbeRecord {
 }
 
 const FANQIE_HOME = "https://fanqienovel.com";
+const ACTIVE_LOGIN_STATUSES: FanqieLoginStatus[] = [
+  "waiting_scan",
+  "scanned",
+  "confirming",
+  "connecting",
+];
 
 function recordFromStatus(status: FanqieStatus, key: string): ProbeRecord | null {
   if (!status.last_checked_at) return null;
@@ -41,6 +48,16 @@ function recordFromStatus(status: FanqieStatus, key: string): ProbeRecord | null
   };
 }
 
+function loginHint(status: FanqieLoginStatus | null, serverMessage: string): string {
+  if (status === "waiting_scan") return "请按页面官方提示，用本人已登录的手机 App 扫码。";
+  if (status === "scanned" || status === "confirming") return "已扫码，请在手机上确认登录。";
+  if (status === "connecting") return "已确认登录，正在验证账号并获取写令牌……";
+  if (status === "connected") return serverMessage || "扫码登录成功，凭据已加密保存。";
+  if (status === "expired") return serverMessage || "二维码已过期，请重新生成。";
+  if (status === "cancelled") return serverMessage || "已取消扫码登录。";
+  return "请按页面官方提示，用本人已登录的手机 App 扫码登录。";
+}
+
 export default function FanqiePage() {
   const toast = useToast();
   const [status, setStatus] = useState<FanqieStatus | null>(null);
@@ -48,11 +65,12 @@ export default function FanqiePage() {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
-  const [cookie, setCookie] = useState("");
-  const [csrfToken, setCsrfToken] = useState("");
-  const [submitted, setSubmitted] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [qrLogin, setQrLogin] = useState<FanqieQrLogin | null>(null);
+  const [loginStatus, setLoginStatus] = useState<FanqieLoginStatus | null>(null);
+  const [loginMessage, setLoginMessage] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -91,47 +109,108 @@ export default function FanqiePage() {
     return () => controller.abort();
   }, [loadStatus, reloadKey]);
 
-  const cookieError = submitted && !cookie.trim() ? "请粘贴完整的 Cookie。" : undefined;
-  const csrfError = submitted && !csrfToken.trim() ? "请粘贴 csrf_token。" : undefined;
-  const anyBusy = saving || probing || clearing;
   const configured = Boolean(status?.configured);
   const checkMeta = fanqieCheckMeta(status?.last_check_status);
-  const hasUnsavedSecret = cookie.trim().length > 0 || csrfToken.trim().length > 0;
+  const loginActive = Boolean(
+    qrLogin &&
+      loginStatus &&
+      ACTIVE_LOGIN_STATUSES.includes(loginStatus) &&
+      !loginError,
+  );
+  const loginCancellable = Boolean(
+    qrLogin && loginStatus && ACTIVE_LOGIN_STATUSES.includes(loginStatus),
+  );
+  const loginMeta = fanqieLoginMeta(loginStatus);
+  const busy = starting || probing || clearing || cancelling || loginActive;
 
-  const handleSave = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (anyBusy) return;
-    setSubmitted(true);
-    setSaveError(null);
-    const cookieValue = cookie.trim();
-    const csrfValue = csrfToken.trim();
-    if (!cookieValue || !csrfValue) {
-      window.requestAnimationFrame(() => {
-        document.getElementById(!cookieValue ? "fanqie-cookie" : "fanqie-csrf")?.focus();
-      });
-      return;
-    }
-    setSaving(true);
+  useEffect(() => {
+    if (!qrLogin || !loginActive) return;
+    const loginId = qrLogin.login_id;
+    let disposed = false;
+    let timer: number | null = null;
+    let controller: AbortController | null = null;
+
+    const schedule = (delay: number) => {
+      if (disposed) return;
+      timer = window.setTimeout(() => {
+        void tick();
+      }, delay);
+    };
+
+    const tick = async () => {
+      if (disposed) return;
+      controller = new AbortController();
+      try {
+        const result = await api.pollFanqieLogin(loginId, controller.signal);
+        if (disposed) return;
+        setLoginStatus(result.status);
+        if (result.message) setLoginMessage(result.message);
+        if (result.status === "connected") {
+          toast.success("扫码登录成功，凭据已加密保存。");
+          setProbeError(null);
+          setProbeHistory([]);
+          await loadStatus({ silent: true });
+          return;
+        }
+        if (!ACTIVE_LOGIN_STATUSES.includes(result.status)) return;
+        schedule(Math.max(1000, Math.round((result.poll_interval_seconds || 3) * 1000)));
+      } catch (err) {
+        if (disposed || isAbortError(err)) return;
+        setLoginError(getErrorMessage(err, "获取扫码状态失败，请重新生成二维码。"));
+      }
+    };
+
+    schedule(Math.max(1000, Math.round((qrLogin.poll_interval_seconds || 3) * 1000)));
+    return () => {
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      controller?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qrLogin?.login_id, loginActive]);
+
+  const handleStart = async () => {
+    if (starting || cancelling || clearing || probing) return;
+    setStarting(true);
+    setLoginError(null);
+    setLoginMessage("");
+    setLoginStatus(null);
+    setQrLogin(null);
     try {
-      const updated = await api.saveFanqieCredentials({ cookie: cookieValue, csrf_token: csrfValue });
-      setStatus(updated);
-      setCookie("");
-      setCsrfToken("");
-      setSubmitted(false);
-      setProbeError(null);
-      setProbeHistory([]);
-      toast.success("番茄账号凭据已保存并加密。");
+      const started = await api.startFanqieLogin();
+      setQrLogin(started);
+      setLoginStatus(started.status);
+      setLoginMessage(started.instruction);
+      toast.success("二维码已生成，请按页面提示扫码。");
     } catch (err) {
-      const message = getErrorMessage(err, "保存凭据失败，请检查内容后重试。");
-      setSaveError(message);
+      const message = getErrorMessage(err, "生成登录二维码失败，请稍后重试。");
+      setLoginError(message);
       toast.error(message);
     } finally {
-      setSaving(false);
+      setStarting(false);
+    }
+  };
+
+  const handleCancelLogin = async () => {
+    if (!qrLogin || starting || cancelling || !loginCancellable) return;
+    setCancelling(true);
+    setLoginError(null);
+    try {
+      const result = await api.cancelFanqieLogin();
+      setLoginStatus("cancelled");
+      setLoginMessage(result.message || "已取消扫码登录。");
+      toast.success("已取消本次扫码登录。");
+    } catch (err) {
+      const message = getErrorMessage(err, "取消扫码登录失败，请稍后重试。");
+      setLoginError(message);
+      toast.error(message);
+    } finally {
+      setCancelling(false);
     }
   };
 
   const handleProbe = async () => {
-    if (anyBusy || !configured) return;
+    if (busy || !configured) return;
     setProbing(true);
     setProbeError(null);
     try {
@@ -180,10 +259,10 @@ export default function FanqiePage() {
     try {
       const updated = await api.clearFanqieCredentials();
       setStatus(updated);
-      setCookie("");
-      setCsrfToken("");
-      setSubmitted(false);
-      setSaveError(null);
+      setQrLogin(null);
+      setLoginStatus(null);
+      setLoginMessage("");
+      setLoginError(null);
       setProbeError(null);
       setProbeHistory([]);
       setClearOpen(false);
@@ -197,24 +276,12 @@ export default function FanqiePage() {
     }
   };
 
-  const resetInputs = () => {
-    setCookie("");
-    setCsrfToken("");
-    setSubmitted(false);
-    setSaveError(null);
-  };
-
-  const describedBy = (field: "cookie" | "csrf") => {
-    const errorId = field === "cookie" ? (cookieError ? "fanqie-cookie-error" : undefined) : csrfError ? "fanqie-csrf-error" : undefined;
-    return errorId ?? `fanqie-${field}-hint`;
-  };
-
   return (
     <div className="page-stack fanqie-page">
       <PageHeader
         eyebrow="发布渠道"
         title="番茄账号"
-        description="保存番茄小说的登录凭据，用于验证登录状态、读取分类与标签，以及在开启自动发布时发布章节。"
+        description="按页面官方提示，用本人已登录的手机 App 扫码。登录凭据只在服务端加密保存，用于验证账号、同步分类与标签，以及发布章节。"
         actions={
           <a href={FANQIE_HOME} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-md">
             <span>打开番茄小说官网</span>
@@ -224,7 +291,7 @@ export default function FanqiePage() {
       />
 
       <Alert tone="info" title="凭据安全">
-        <p>凭据仅保存在服务端并加密，不要在此页面以外分享。页面不会回显已保存的 Cookie 与 csrf_token，也不会把它们写入浏览器存储。</p>
+        <p>登录凭据仅保存在服务端并加密，不回显到页面或浏览器存储。二维码等同于一次登录授权，请勿转发。</p>
       </Alert>
 
       {error && status ? (
@@ -259,7 +326,7 @@ export default function FanqiePage() {
             <Card className="fanqie-status-card">
               <SectionTitle
                 title="账号状态"
-                description="这里只显示配置状态与探测结果，不显示任何凭据内容。"
+                description="这里只显示登录状态与探测结果，不显示 Cookie、写令牌或二维码内容。"
                 action={
                   <Badge tone={configured ? "success" : "neutral"} dot>
                     {configured ? "已配置" : "未配置"}
@@ -285,7 +352,7 @@ export default function FanqiePage() {
                     icon={ArrowClockwise}
                     loading={probing}
                     busyLabel="正在探测…"
-                    disabled={!configured || (anyBusy && !probing)}
+                    disabled={!configured || (busy && !probing)}
                     onClick={() => void handleProbe()}
                   >
                     探测登录状态
@@ -296,10 +363,10 @@ export default function FanqiePage() {
                     ? status.last_check_message
                     : configured
                       ? "凭据已保存但尚未探测。点击「探测登录状态」验证登录是否有效。"
-                      : "尚未保存凭据。保存 Cookie 与 csrf_token 后即可探测登录状态。"}
+                      : "尚未扫码登录。生成二维码并完成手机确认后即可探测登录状态。"}
                 </p>
                 {!configured ? (
-                  <p className="field-hint">探测按钮会在保存凭据后启用。探测只使用服务端已保存的凭据。</p>
+                  <p className="field-hint">探测按钮会在扫码登录成功后启用。探测只使用服务端已保存的凭据。</p>
                 ) : null}
               </div>
 
@@ -311,11 +378,11 @@ export default function FanqiePage() {
 
               <dl className="fanqie-facts">
                 <div>
-                  <dt>凭据状态</dt>
-                  <dd>{configured ? "服务端已加密保存" : "尚未保存"}</dd>
+                  <dt>登录状态</dt>
+                  <dd>{configured ? "服务端已加密保存" : "尚未登录"}</dd>
                 </div>
                 <div>
-                  <dt>凭据更新时间</dt>
+                  <dt>登录更新时间</dt>
                   <dd>{formatDateTime(status.updated_at)}</dd>
                 </div>
                 <div>
@@ -334,7 +401,7 @@ export default function FanqiePage() {
                   <span>最近 5 条；刷新页面后重新从服务端读取最近一次结果。</span>
                 </div>
                 {probeHistory.length === 0 ? (
-                  <p className="probe-history-empty">尚无探测记录。保存凭据后点击「探测登录状态」查看结果。</p>
+                  <p className="probe-history-empty">尚无探测记录。扫码登录后点击「探测登录状态」查看结果。</p>
                 ) : (
                   <ul className="probe-history-list">
                     {probeHistory.map((record, index) => {
@@ -355,166 +422,148 @@ export default function FanqiePage() {
               </div>
             </Card>
 
-            <Card className="fanqie-form-card">
+            <Card className="fanqie-form-card fanqie-qr-card">
               <SectionTitle
-                title="保存登录凭据"
-                description="粘贴来自已登录浏览器的 Cookie 与 csrf_token。保存成功后输入框会立即清空，服务端不会返回已保存的值。"
+                title="扫码登录番茄账号"
+                description="按页面提示用本人已登录的手机 App 扫码，并在手机上确认。登录成功后会自动取得写令牌并替换已保存的凭据。"
                 action={
                   <Badge tone={configured ? "success" : "neutral"}>
-                    {configured ? "服务端已保存" : "尚未保存"}
+                    {configured ? "已保存凭据" : "尚未登录"}
                   </Badge>
                 }
               />
 
-              <form className="form-stack" onSubmit={handleSave} noValidate autoComplete="off">
-                {saveError ? (
-                  <Alert tone="danger" title="未能保存凭据">
-                    <p>{saveError}</p>
-                  </Alert>
-                ) : null}
+              {loginError ? (
+                <Alert tone="danger" title="扫码登录未完成">
+                  <p>{loginError}</p>
+                </Alert>
+              ) : null}
 
-                {configured && hasUnsavedSecret ? (
-                  <Alert tone="warning" title="输入框中有尚未保存的新凭据">
-                    <p>点击「保存凭据」后会替换服务端当前的凭据；直接点击「探测登录状态」只会使用已保存的旧凭据。</p>
-                  </Alert>
-                ) : null}
-
-                <div className="form-grid form-grid-2">
-                  <Field
-                    label="Cookie"
-                    htmlFor="fanqie-cookie"
-                    required
-                    hint="复制完整的 Cookie 值，不要包含“Cookie:”这个字段名。"
-                    error={cookieError}
-                  >
-                    <textarea
-                      id="fanqie-cookie"
-                      name="cookie"
-                      className={`input textarea secret-textarea${cookieError ? " input-invalid" : ""}`}
-                      rows={6}
-                      value={cookie}
-                      onChange={(event) => {
-                        setCookie(event.target.value);
-                        setSaveError(null);
-                      }}
-                      placeholder={
-                        configured
-                          ? "已保存凭据，输入框不会回显。粘贴新的 Cookie 可替换旧凭据。"
-                          : "在此粘贴完整的 Cookie"
-                      }
-                      autoComplete="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      aria-required="true"
-                      aria-invalid={cookieError ? true : undefined}
-                      aria-describedby={describedBy("cookie")}
-                    />
-                  </Field>
-
-                  <Field
-                    label="csrf_token"
-                    htmlFor="fanqie-csrf"
-                    required
-                    hint="只粘贴 csrf_token 的值，不要包含字段名、等号或引号。"
-                    error={csrfError}
-                  >
-                    <textarea
-                      id="fanqie-csrf"
-                      name="csrf_token"
-                      className={`input textarea secret-textarea${csrfError ? " input-invalid" : ""}`}
-                      rows={6}
-                      value={csrfToken}
-                      onChange={(event) => {
-                        setCsrfToken(event.target.value);
-                        setSaveError(null);
-                      }}
-                      placeholder={
-                        configured
-                          ? "已保存凭据，输入框不会回显。粘贴新的 csrf_token 可替换旧凭据。"
-                          : "在此粘贴 csrf_token 的值"
-                      }
-                      autoComplete="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      aria-required="true"
-                      aria-invalid={csrfError ? true : undefined}
-                      aria-describedby={describedBy("csrf")}
-                    />
-                  </Field>
+              {!qrLogin ? (
+                <div className="fanqie-qr-empty">
+                  <div className="fanqie-qr-empty-icon" aria-hidden="true">
+                    <QrCode size={44} weight="duotone" />
+                  </div>
+                  <div>
+                    <h3>生成二维码后扫码登录</h3>
+                    <p>
+                      二维码只在本次登录有效。
+                      {configured ? "登录成功后会替换当前保存的凭据。" : "扫码成功后会自动保存凭据。"}
+                    </p>
+                  </div>
                 </div>
+              ) : loginStatus === "connected" ? (
+                <Alert tone="success" title="扫码登录成功">
+                  <p>
+                    {loginMessage || "登录凭据已加密保存。"}
+                    可以点击上方「探测登录状态」检查账号是否可用。
+                  </p>
+                </Alert>
+              ) : (
+                <div className="fanqie-qr-layout">
+                  <div className={`fanqie-qr-frame${loginActive ? "" : " fanqie-qr-inactive"}`}>
+                    <img
+                      src={qrLogin.qrcode}
+                      alt="番茄账号扫码登录二维码"
+                      width={220}
+                      height={220}
+                    />
+                  </div>
+                  <div className="fanqie-qr-info">
+                    <div className="fanqie-qr-status" role="status" aria-live="polite">
+                      <Badge tone={loginMeta.tone} dot>
+                        {loginMeta.label}
+                      </Badge>
+                      {loginActive ? (
+                        <span className="fanqie-qr-time">有效期至 {formatDateTime(qrLogin.expires_at)}</span>
+                      ) : null}
+                    </div>
+                    <p className="fanqie-qr-message">{loginHint(loginStatus, loginMessage)}</p>
+                    <p className="field-hint">{qrLogin.instruction}</p>
+                    <p className="field-hint">请按二维码页面的官方提示，用本人已登录的手机 App 扫码确认；当前可能是抖音 App。</p>
+                  </div>
+                </div>
+              )}
 
-                <p className="field-hint fanqie-form-note">
-                  保存新凭据会同时覆盖 Cookie 与 csrf_token，两者需来自同一个已登录会话。输入内容只随本次请求发送到服务端，不会写入浏览器存储。
-                </p>
-
-                <div className="fanqie-form-actions">
+              <div className="fanqie-qr-actions">
+                <Button
+                  variant="primary"
+                  icon={QrCode}
+                  loading={starting}
+                  busyLabel="正在生成二维码…"
+                  onClick={() => void handleStart()}
+                  disabled={!starting && (cancelling || clearing || probing)}
+                >
+                  {qrLogin ? "重新生成二维码" : "生成登录二维码"}
+                </Button>
+                {loginCancellable ? (
                   <Button
-                    type="submit"
-                    variant="primary"
-                    loading={saving}
-                    busyLabel="正在保存…"
-                    disabled={anyBusy && !saving}
+                    variant="secondary"
+                    loading={cancelling}
+                    busyLabel="正在取消…"
+                    onClick={() => void handleCancelLogin()}
+                    disabled={starting || cancelling}
                   >
-                    保存凭据
+                    取消本次登录
                   </Button>
-                  <Button
-                    variant="ghost"
-                    onClick={resetInputs}
-                    disabled={saving || (!cookie && !csrfToken && !submitted && !saveError)}
-                  >
-                    清空输入
-                  </Button>
+                ) : null}
+                {configured ? (
                   <Button
                     variant="danger-soft"
                     icon={Trash}
                     onClick={openClear}
-                    disabled={!configured || anyBusy}
+                    disabled={busy}
                   >
                     清除已保存凭据
                   </Button>
-                </div>
-              </form>
+                ) : null}
+              </div>
+
+              <p className="field-hint fanqie-form-note">
+                扫码成功后保存的是登录 Cookie 与自动取得的写令牌，两者不会在页面显示，也不会写入浏览器存储。
+                已登录状态下重新扫码时，成功后才会替换旧凭据。
+              </p>
             </Card>
           </div>
 
-          <aside className="fanqie-aside" aria-label="获取凭据的步骤与说明">
+          <aside className="fanqie-aside" aria-label="扫码登录步骤与说明">
             <Card className="fanqie-guide-card">
               <SectionTitle
-                title="如何获取登录凭据"
-                description="全程只在自己的浏览器中操作。以下步骤不会读取或展示真实凭据。"
+                title="如何扫码登录"
+                description="全程只需手机扫码，不需要从浏览器复制 Cookie 或写令牌。"
               />
               <ol className="guide-steps">
                 <li>
                   <span className="guide-step-index" aria-hidden="true">01</span>
                   <div>
-                    <h3>登录番茄小说</h3>
-                    <p>在浏览器打开番茄小说官网并登录作者账号，进入作家专区。</p>
+                    <h3>生成登录二维码</h3>
+                    <p>点击「生成登录二维码」，二维码只在本次登录有效。</p>
                   </div>
                 </li>
                 <li>
                   <span className="guide-step-index" aria-hidden="true">02</span>
                   <div>
-                    <h3>打开开发者工具</h3>
-                    <p>按 F12 打开开发者工具，切换到「网络」面板，重新加载或刷新页面，让请求列表出现内容。</p>
+                    <h3>按提示用手机 App 扫码</h3>
+                    <p>打开二维码页面提示的 App（当前可能是抖音 App），扫描页面上的二维码。请确认二维码来自本站。</p>
                   </div>
                 </li>
                 <li>
                   <span className="guide-step-index" aria-hidden="true">03</span>
                   <div>
-                    <h3>复制 Cookie 和 csrf_token</h3>
-                    <p>点开任意一个发往番茄小说域名的请求。在「请求标头」中找到 Cookie，复制完整值；在请求标头或表单数据中查找 csrf_token（字段名也可能是 csrf），只复制它的值。不同页面的位置略有差异，不要执行来源不明的脚本。</p>
+                    <h3>在手机上确认</h3>
+                    <p>等待页面状态变为已登录。扫码成功后，服务端会保存 Cookie 并自动取得写令牌。</p>
                   </div>
                 </li>
                 <li>
                   <span className="guide-step-index" aria-hidden="true">04</span>
                   <div>
-                    <h3>粘贴、保存并探测</h3>
-                    <p>把两个值分别粘贴到左侧输入框，点击「保存凭据」，再点击「探测登录状态」。如果提示登录失效，请重新登录后复制最新值。</p>
+                    <h3>探测账号状态</h3>
+                    <p>点击「探测登录状态」确认账号可用。若提示登录失效，请重新扫码。</p>
                   </div>
                 </li>
               </ol>
               <div className="guide-note">
-                <p>Cookie 等同于登录状态，请像密码一样保管。不要在截图、聊天或工单中分享完整值。</p>
+                <p>二维码等同于一次登录授权，请勿转发或截图给他人。登录凭据只在服务端加密保存。</p>
               </div>
               <div className="guide-links">
                 <a href={FANQIE_HOME} target="_blank" rel="noopener noreferrer" className="text-link inline-link">
@@ -553,7 +602,7 @@ export default function FanqiePage() {
       >
         <div className="dialog-stack">
           <Alert tone="warning" title="依赖番茄账号的功能将暂停">
-            清除后，账号状态变为未配置，登录探测、读取分类与标签以及章节发布都将不可用，直到重新保存有效凭据。已经发布成功的章节不受影响。
+            清除后，账号状态变为未配置，登录探测、读取分类与标签以及章节发布都将不可用，直到重新扫码登录。已经发布成功的章节不受影响。
           </Alert>
           {status?.last_checked_at ? (
             <p className="dialog-explain">

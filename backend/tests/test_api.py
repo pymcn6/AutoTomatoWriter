@@ -1284,7 +1284,7 @@ def test_fanqie_account_status_credentials_probe_and_queries(
         "updated_at": None,
         "last_checked_at": None,
         "last_check_status": "never",
-        "last_check_message": "尚未配置番茄 Cookie。",
+        "last_check_message": "尚未配置番茄账号。",
     }
 
     for path in ("/api/fanqie/categories", "/api/fanqie/labels", "/api/fanqie/books"):
@@ -1435,3 +1435,121 @@ def test_fanqie_account_status_credentials_probe_and_queries(
     )
     assert no_csrf.status_code == 403
     assert error_of(no_csrf)["code"] == "CSRF_REJECTED"
+
+
+class StubFanqieLogin:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        self.errors: dict[str, ServiceError] = {}
+
+    async def start(self, db: Any) -> dict[str, Any]:
+        self.calls.append(("start", None))
+        if "start" in self.errors:
+            raise self.errors["start"]
+        return {
+            "login_id": "login-from-stub",
+            "status": "waiting_scan",
+            "qrcode": "data:image/png;base64,AAAA",
+            "instruction": "请使用本人手机扫码，并在手机上确认登录。",
+            "expires_at": "2026-12-26T00:05:00Z",
+            "poll_interval_seconds": 3,
+        }
+
+    async def poll(self, db: Any, login_id: str) -> dict[str, Any]:
+        self.calls.append(("poll", login_id))
+        if "poll" in self.errors:
+            raise self.errors["poll"]
+        return {
+            "login_id": login_id,
+            "status": "connected",
+            "message": "扫码登录成功，凭据已加密保存。",
+            "poll_interval_seconds": 3,
+        }
+
+    async def cancel(self, db: Any) -> dict[str, Any]:
+        self.calls.append(("cancel", None))
+        if "cancel" in self.errors:
+            raise self.errors["cancel"]
+        return {"status": "cancelled", "message": "已取消扫码登录。"}
+
+    def clear_pending(self, db: Any) -> None:
+        self.calls.append(("clear_pending", None))
+
+
+def test_fanqie_qr_login_routes_wire_service_and_require_csrf(
+    api_settings: Settings, fanqie_client: TestClient
+) -> None:
+    client = fanqie_client
+    login(client, api_settings, change=True)
+    stub = StubFanqieLogin()
+    client.app.state.fanqie_login = stub
+
+    for method, path in (
+        ("post", "/api/fanqie/login/start"),
+        ("delete", "/api/fanqie/login"),
+    ):
+        rejected = getattr(client, method)(path)
+        assert rejected.status_code == 403
+        assert error_of(rejected)["code"] == "CSRF_REJECTED"
+    assert stub.calls == []
+
+    started = client.post("/api/fanqie/login/start", headers=H)
+    assert started.status_code == 200
+    assert started.json() == {
+        "login_id": "login-from-stub",
+        "status": "waiting_scan",
+        "qrcode": "data:image/png;base64,AAAA",
+        "instruction": "请使用本人手机扫码，并在手机上确认登录。",
+        "expires_at": "2026-12-26T00:05:00Z",
+        "poll_interval_seconds": 3,
+    }
+    assert "cookie" not in started.text.lower()
+    assert "csrf" not in started.text.lower()
+
+    polled = client.get("/api/fanqie/login/login-from-stub")
+    assert polled.status_code == 200
+    assert polled.json()["status"] == "connected"
+
+    cancelled = client.delete("/api/fanqie/login", headers=H)
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert stub.calls == [
+        ("start", None),
+        ("poll", "login-from-stub"),
+        ("cancel", None),
+    ]
+
+    # 清除旧凭据时也要丢弃尚未完成的扫码登录。
+    cleared = client.delete("/api/fanqie/credentials", headers=H)
+    assert cleared.status_code == 200
+    assert stub.calls[-1] == ("clear_pending", None)
+
+
+def test_fanqie_qr_login_maps_service_errors(
+    api_settings: Settings, fanqie_client: TestClient
+) -> None:
+    client = fanqie_client
+    login(client, api_settings, change=True)
+    stub = StubFanqieLogin()
+    client.app.state.fanqie_login = stub
+
+    stub.errors["start"] = ServiceError("FANQIE_RATE_LIMITED", "请求过于频繁，请稍后再试。")
+    limited = client.post("/api/fanqie/login/start", headers=H)
+    assert limited.status_code == 429
+    assert error_of(limited)["code"] == "FANQIE_RATE_LIMITED"
+
+    stub.errors["start"] = ServiceError("FANQIE_LOGIN_REPLACED", "登录请求已被替换，请使用最新二维码。")
+    replaced = client.post("/api/fanqie/login/start", headers=H)
+    assert replaced.status_code == 409
+    assert error_of(replaced)["code"] == "FANQIE_LOGIN_REPLACED"
+
+    stub.errors["poll"] = ServiceError("FANQIE_LOGIN_NOT_FOUND", "登录请求不存在或已完成。")
+    missing = client.get("/api/fanqie/login/old-id")
+    assert missing.status_code == 404
+    assert error_of(missing)["code"] == "FANQIE_LOGIN_NOT_FOUND"
+
+    stub.errors.pop("start")
+    stub.errors["cancel"] = ServiceError("FANQIE_LOGIN_NOT_FOUND", "登录请求已失效。")
+    not_found = client.delete("/api/fanqie/login", headers=H)
+    assert not_found.status_code == 404
+    assert error_of(not_found)["code"] == "FANQIE_LOGIN_NOT_FOUND"

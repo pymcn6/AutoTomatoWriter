@@ -99,6 +99,18 @@ const FANQIE_CHECK: Record<string, StatusMeta> = {
 
 export const fanqieCheckMeta = (status: string | null | undefined) => lookup(FANQIE_CHECK, status);
 
+const FANQIE_LOGIN: Record<string, StatusMeta> = {
+  waiting_scan: { label: "等待扫码", tone: "info" },
+  scanned: { label: "已扫码", tone: "accent" },
+  confirming: { label: "待确认", tone: "accent" },
+  connecting: { label: "正在验证", tone: "info" },
+  connected: { label: "已登录", tone: "success" },
+  expired: { label: "二维码过期", tone: "warning" },
+  cancelled: { label: "已取消", tone: "neutral" },
+};
+
+export const fanqieLoginMeta = (status: string | null | undefined) => lookup(FANQIE_LOGIN, status);
+
 const RULES_CHECK: Record<string, StatusMeta> = {
   never: { label: "尚未检查", tone: "neutral" },
   ok: { label: "检查成功", tone: "success" },
