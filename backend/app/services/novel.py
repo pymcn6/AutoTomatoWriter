@@ -114,6 +114,15 @@ class DraftRevision(BaseModel):
     change_note: str = Field(default="", max_length=500)
 
 
+class DraftAddition(BaseModel):
+    """只补写尚未达到字数要求时新增的正文段落，避免重新输出整章。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    addition: str = Field(min_length=30, max_length=6000)
+    change_note: str = Field(default="", max_length=500)
+
+
 class ChapterSummary(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 

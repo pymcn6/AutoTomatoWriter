@@ -81,6 +81,38 @@ def _mock_body(chapter_number: int, sentences: int = 32) -> str:
     return f"这是第{chapter_number}章的演示正文。" + "".join(parts)
 
 
+_ADDITION_BANK = [
+    "林见夏把掌心贴在旧仓库潮湿的墙面上，顺着新裂纹摸到一处松动的砖缝。",
+    "周行舟没有立刻回答，只把钥匙举到灯下，让齿尖那点新鲜的划痕露出来。",
+    "远处传来渔船的柴油机声，节奏忽快忽慢，像有人隔着水面试探他们的耐心。",
+    "那半张照片的背面还留着胶水，边缘粘着一根很细的蓝线，与信封封口一模一样。",
+    "林见夏故意问起三年前的雨夜，周行舟抿紧嘴唇，握着钥匙的手却停了一瞬。",
+    "砖缝后露出半截铅笔写的号码，最末一位被指甲刮掉，只能看出有人回来改过。",
+    "两人把木板轻轻抬起，一股混着海盐和煤灰的潮气立刻从暗格里涌出来。",
+    "周行舟低声提醒她别碰最上面的纸，可自己的袖口已经沾上了那层发白的灰。",
+]
+
+
+def _mock_addition(chapter_number: int, required_words: int, revision: int) -> str:
+    target = max(120, int(required_words))
+    paragraphs: list[str] = []
+    current: list[str] = []
+    count = 0
+    index = 0
+    while count < target and index < 80:
+        sentence = _ADDITION_BANK[index % len(_ADDITION_BANK)]
+        sentence += f"这是第{chapter_number}章第{revision}轮补写的第{index + 1}个细节。"
+        current.append(sentence)
+        count += sum(1 for char in sentence if "\u4e00" <= char <= "\u9fff")
+        if len(current) == 2:
+            paragraphs.append("".join(current))
+            current = []
+        index += 1
+    if current:
+        paragraphs.append("".join(current))
+    return "\n\n".join(paragraphs)
+
+
 def _mock_chapters(start: int, end: int) -> list[dict[str, Any]]:
     chapters = []
     for number in range(start, end + 1):
@@ -182,6 +214,17 @@ def mock_content(kind: str, context: dict[str, Any] | None = None) -> str:
                     "foreshadowing": "没有署名的信，以及只有旧人才知道的敲门暗号。",
                     "new_terms": "旧港修缮项目：正在改造港口的公共工程。",
                 },
+            },
+            ensure_ascii=False,
+        )
+    if kind == "addition":
+        number = int(ctx.get("chapter_number", 1))
+        required_words = int(ctx.get("required_words", 360))
+        revision = int(ctx.get("revision", 2))
+        return json.dumps(
+            {
+                "addition": _mock_addition(number, required_words, revision),
+                "change_note": "演示模式：只补写新的动作、对话与现场细节。",
             },
             ensure_ascii=False,
         )

@@ -512,6 +512,11 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
+  } else if (upperMethod === "POST") {
+    // 生产环境的 EdgeOne 会把没有请求体的 POST 直接返回成 HTML 404，请求甚至到不了
+    // FastAPI。无参数动作统一发送空 JSON 对象；后端路由不声明请求体参数，会忽略它。
+    headers["Content-Type"] = "application/json";
+    payload = "{}";
   }
 
   const send = () =>

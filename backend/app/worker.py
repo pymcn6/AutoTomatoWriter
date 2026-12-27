@@ -40,6 +40,7 @@ from .services.novel import (
     CalendarOutline,
     ChapterNotes,
     ChapterSummary,
+    DraftAddition,
     DraftPayload,
     DraftRevision,
     book_title_for_platform,
@@ -54,10 +55,10 @@ from .services.novel import (
 )
 from .services.planner import generate_story_plan
 from .services.prompts import (
+    addition_messages,
     calendar_messages,
     expand_messages,
     polish_messages,
-    repair_messages,
     summary_messages,
     writer_messages,
 )
@@ -1318,30 +1319,34 @@ class JobWorker:
                     chapter_number=number,
                 )
             else:
-                feedback = (
-                    f"字数不足：当前有效字数 {wc.word_count} 字，本书最低要求 {min_words} 字，"
-                    f"规划目标约 {target_words} 字。请保留现有情节并定向扩充，"
-                    f"使修订后的有效正文至少达到 {goal_words} 字。"
-                )
-                messages = repair_messages(
+                required_words = min(1200, max(360, goal_words - wc.word_count + 120))
+                messages = addition_messages(
                     book_snapshot,
                     plan,
                     chapter_plan,
                     previous,
                     foreshadow,
                     current_draft,
-                    feedback,
+                    wc.word_count,
+                    goal_words,
+                    required_words,
                     self.settings,
                 )
-                mock_kind = "repair"
+                mock_kind = "addition"
                 self._log_event(
                     job_id,
                     "repair",
-                    f"第{number}章字数仍未达标（当前 {wc.word_count} 字），开始第 {revision} 次修正。",
+                    f"第{number}章字数仍未达标（当前 {wc.word_count} 字），"
+                    f"开始第 {revision} 次补写；本轮只新增正文段落，至少新增 {required_words} 个有效汉字。",
                     level="warning",
                     chapter_number=number,
                 )
-            mock_context = {"chapter_number": number, "minimum_words": goal_words}
+            mock_context = {
+                "chapter_number": number,
+                "minimum_words": goal_words,
+                "revision": revision,
+                "required_words": required_words if revision > 1 else 0,
+            }
             revision_model: DraftRevision | None = None
             last_error = None
             for attempt in range(2):
@@ -1354,17 +1359,34 @@ class JobWorker:
                 if result is None:
                     raise ServiceError("MODEL_NOT_CONFIGURED", "尚未配置可用于修订的模型。")
                 try:
-                    revision_model = cast(
-                        DraftRevision,
-                        parse_model(DraftRevision, result.text, context=f"第{number}章修订稿"),
-                    )
+                    if revision == 1:
+                        revision_model = cast(
+                            DraftRevision,
+                            parse_model(DraftRevision, result.text, context=f"第{number}章修订稿"),
+                        )
+                    else:
+                        addition = cast(
+                            DraftAddition,
+                            parse_model(DraftAddition, result.text, context=f"第{number}章新增段落"),
+                        )
+                        original_body = str(current_draft.get("body") or "").strip()
+                        addition_text = addition.addition.strip()
+                        if not addition_text or addition_text in original_body:
+                            raise ServiceError(
+                                "LLM_SCHEMA_INVALID",
+                                f"第{number}章新增段落为空或与现有正文重复，未写入。",
+                            )
+                        merged = dict(current_draft)
+                        merged["body"] = f"{original_body}\n\n{addition_text}".strip()
+                        merged["change_note"] = addition.change_note
+                        revision_model = DraftRevision.model_validate(merged)
                     break
                 except ServiceError as exc:
                     last_error = exc
                     self._log_event(
                         job_id,
                         "repair",
-                        f"第{number}章修订稿格式不符合要求，正在重试（第 {attempt + 1} 次）：{exc.message}",
+                        f"第{number}章修订稿或新增段落不符合要求，正在重试（第 {attempt + 1} 次）：{exc.message}",
                         level="warning",
                         chapter_number=number,
                     )
@@ -1398,7 +1420,8 @@ class JobWorker:
             self._log_event(
                 job_id,
                 "repair",
-                f"第{number}章第 {revision} 次修订完成，当前有效字数 {wc.word_count} 字，最低要求 {min_words} 字。",
+                f"第{number}章第 {revision} 次{'修订' if revision == 1 else '补写'}完成，"
+                f"当前有效字数 {wc.word_count} 字，最低要求 {min_words} 字。",
                 level="info" if wc.passed else "warning",
                 chapter_number=number,
             )

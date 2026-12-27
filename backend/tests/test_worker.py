@@ -918,10 +918,56 @@ def test_word_count_retry_exhaustion_fails_with_clear_reason(tmp_path: Path) -> 
         assert ch["retry_count"] == 3
         assert ch["last_error"] and "最低" in ch["last_error"]
         assert ch["summary"] is None and ch["publication"] is None and detail["fanqie_book_id"] is None
-        # 蓝图 + 分章各 1 次、1 次日历、1 次初稿 + 3 次修订（第 1 次扩写、后 2 次修复），之后不再调用。
-        assert kinds == ["plan", "plan", "calendar", "draft", "expand", "repair", "repair"], kinds
+        # 蓝图 + 分章各 1 次、1 次日历、1 次初稿 + 3 次修订（第 1 次整章扩写、后 2 次只补新增段落），之后不再调用。
+        assert kinds == ["plan", "plan", "calendar", "draft", "expand", "addition", "addition"], kinds
         assert world.calls == []
         assert detail["plan"]["calendar"] is not None
+
+
+def test_word_count_repair_appends_only_new_prose_and_accumulates(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    # 初稿 574 字、首次整章扩写后 1166 字，都离最低要求 1200 字只差一点；
+    # 新版第二轮只请求新增段落 614 字，渲染后有效字数应跨过门槛。
+    wc = FakeWordCount(factor=0.5)
+    llm = LLMService(settings)
+    kinds: list[str] = []
+    original = llm.complete_with_model
+
+    async def counting(*args: Any, **kwargs: Any) -> LLMResult:
+        kinds.append(kwargs.get("mock_kind", "test"))
+        return await original(*args, **kwargs)
+
+    llm.complete_with_model = counting  # type: ignore[method-assign]
+    app = build_app(settings, world, wc, llm=llm, retries=3)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="增量扩写测试", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"failed", "completed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        assert kinds == ["plan", "plan", "calendar", "draft", "expand", "addition", "polish", "summary"], kinds
+
+        detail = client.get(f"/api/books/{book_id}").json()
+        chapter = detail["chapters"][0]
+        assert detail["status"] == "completed"
+        assert chapter["status"] == "completed" and chapter["word_count_pass"] is True
+        assert chapter["word_count"] >= MIN_WORDS
+        # 一次整章扩写 + 一次只增补正文段落；没有把新增段落当作另一轮改写覆盖原稿。
+        assert chapter["retry_count"] == 2
+        content = client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"]
+        original_marker = "这是第1章的演示正文。"
+        addition_marker = "第1章第2轮补写的第1个细节"
+        ending_hook = "门外传来约定好的两下敲门声"
+        assert content.count(original_marker) == 1
+        assert content.count(addition_marker) == 1
+        assert content.index(original_marker) < content.index(addition_marker) < content.rindex(ending_hook)
+        messages = "\n".join(event["message"] for event in done["events"])
+        assert "只新增正文段落" in messages
+        assert "第1章第 2 次补写完成" in messages
+        assert world.calls == []
 
 
 def test_worker_fails_when_required_model_route_missing(tmp_path: Path) -> None:

@@ -147,6 +147,11 @@ REVISION_SHAPE = {
     "change_note": "一句话说明改了什么",
 }
 
+ADDITION_SHAPE = {
+    "addition": "只写要新增的正文段落（不是重写后的全章），段落之间用 \\n\\n 分隔",
+    "change_note": "一句话说明补写了哪些动作、对话或细节",
+}
+
 
 def planning_messages(book: Book, settings: Settings) -> list[dict[str, str]]:
     docs = _planning_docs(settings)
@@ -442,6 +447,51 @@ def repair_messages(
         "只修正这些问题，尽量保留原有情节与有效文字。若涉及字数不足，必须保留原有正文并作定向扩充。"
         "不要增加超出当前章节规划的重大事件，不要改变已确定的人物动机。\n"
         "返回修订后的完整章节，只输出以下结构的 JSON：\n" + _json(REVISION_SHAPE)
+    )
+    context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
+    user = context + "\n\n当前章节草稿（JSON）：\n" + _json(current_draft)
+    return [
+        {"role": "system", "content": _system(docs) + instructions},
+        {"role": "user", "content": user},
+    ]
+
+
+def addition_messages(
+    book: Book,
+    story_plan: dict[str, Any],
+    chapter_plan: dict[str, Any],
+    previous_summaries: list[dict[str, Any]],
+    foreshadowing_excerpt: str,
+    current_draft: dict[str, Any],
+    current_words: int,
+    goal_words: int,
+    required_words: int,
+    settings: Settings,
+) -> list[dict[str, str]]:
+    """字数不足且整章重写增益很小时，只请求可接在正文末尾的新增段落。"""
+
+    docs = [
+        doc(settings, "SKILL.md"),
+        doc(settings, "references/guides/content-expansion.md"),
+        doc(settings, "references/guides/chapter-template.md"),
+        CHARACTER_DEPTH_RULES,
+        NATURAL_PROSE_RULES,
+    ]
+    n = int(chapter_plan["chapterNumber"])
+    instructions = (
+        f"\n\n## 本次任务：只补写第 {n} 章缺少的正文\n"
+        f"当前完整章节的有效字数 {current_words}，未达到最低要求 {book.min_words_per_chapter}；"
+        f"规划目标约 {book.target_words_per_chapter}，本轮应让全章至少达到 {goal_words} 字。\n"
+        "上一轮修订对现有正文的提升不足。本轮不要重写、复述或压缩现有章稿，"
+        "只写准备接在现有正文末尾、章末钩子之前的新增段落。\n"
+        "请阅读当前草稿的结尾与章末钩子，紧接现有最后一个场面继续推进本章已规划的情节。"
+        f"新增文本本身必须至少含 {required_words} 个有效汉字，建议略多写一些留出余量"
+        "（标点、空白、字段名不计）。\n"
+        "必须写出实际发生的动作、带有目的的对话、人物反应、环境与感官细节和因果推进；"
+        "不能只给提纲、总结、重复句或一两句短话。不要新增超出本章规划的重大事件或设定，"
+        "不要重复现有段落，也不要把原稿改写后放进 addition。\n"
+        "只输出以下结构的 JSON，addition 只包含新增正文，不包含 opening、ending_hook 或原有正文：\n"
+        + _json(ADDITION_SHAPE)
     )
     context = _chapter_context(book, story_plan, chapter_plan, previous_summaries, foreshadowing_excerpt)
     user = context + "\n\n当前章节草稿（JSON）：\n" + _json(current_draft)
