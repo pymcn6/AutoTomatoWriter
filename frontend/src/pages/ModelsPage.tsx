@@ -486,7 +486,7 @@ function ModelFormDialog({ mode, model, defaultProvider, onClose, onSaved }: Mod
               label="超时时间（秒）"
               htmlFor="model-timeout_seconds"
               required
-              hint="单次请求的最长等待时间，范围 5–1200 秒。"
+              hint="等待模型响应或流式输出中断的最长时间，范围 5–1200 秒；正文持续流式输出时可超过该时长以便写完长章节。"
               error={fieldError("timeout_seconds")}
             >
               <input

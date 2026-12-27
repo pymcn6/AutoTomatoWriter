@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
@@ -19,6 +20,9 @@ from .mock_llm import mock_content
 
 
 MIN_REQUEST_TIMEOUT_SECONDS = 5.0
+# 流式请求只要持续有增量，就不应因生成总时长超过“等待响应时间”而被误杀。
+# 这里仍保留一个有界上限，避免异常网关用无意义的滴流无限占用工作线程。
+STREAM_TOTAL_TIMEOUT_SECONDS = 900.0
 
 
 @dataclass
@@ -274,6 +278,10 @@ class LLMService:
             payload["thinking"] = {
                 "type": "enabled" if (thinking is True or reasoning_effort) else "disabled"
             }
+            # 长篇 JSON 初稿通常需要数分钟。非流式请求要等整包生成完毕才返回
+            # 响应头，会把正常的慢生成误判成“无响应”；SSE 则可按增量持续
+            # 确认模型仍在工作，并由 httpx 的 read timeout 检测真正的中断。
+            payload["stream"] = True
         else:
             payload["max_tokens"] = max_tokens or model.max_output_tokens
             if json_mode:
@@ -307,6 +315,15 @@ class LLMService:
         ) as client:
             for attempt in range(self.tries):
                 try:
+                    if xiaomi:
+                        return await self._complete_streaming(
+                            client,
+                            url,
+                            headers,
+                            payload,
+                            model,
+                            timeout=timeout,
+                        )
                     # httpx 的 read timeout 会在收到任意字节后重置；服务端缓慢滴流时
                     # 单次调用仍可能远超配置。这里额外给整个请求（含 400 兼容重试）设硬上限。
                     response = await asyncio.wait_for(
@@ -325,6 +342,10 @@ class LLMService:
                         f"无法连接模型「{model.name}」，请检查 Base URL 或网络。",
                         retryable=True,
                     )
+                except ServiceError as exc:
+                    if not exc.retryable:
+                        raise
+                    last_error = exc
                 else:
                     code = response.status_code
                     if code == 200:
@@ -338,53 +359,169 @@ class LLMService:
                             raise ServiceError("LLM_BAD_RESPONSE", "模型接口响应格式异常。")
                         text, finish_reason = _response_text(data)
                         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-                        details = (
-                            usage.get("completion_tokens_details")
-                            if isinstance(usage.get("completion_tokens_details"), dict)
-                            else {}
-                        )
-                        return LLMResult(
-                            text=text,
-                            model_id=model.id,
-                            model_name=model.model_name,
-                            provider=model.provider,
-                            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                            completion_tokens=int(usage.get("completion_tokens") or 0),
-                            finish_reason=finish_reason,
-                            reasoning_tokens=int(details.get("reasoning_tokens") or 0),
-                        )
+                        return self._result_from_usage(model, text, finish_reason, usage)
                     detail = _error_message(response)
-                    if code in {401, 403}:
-                        raise ServiceError(
-                            "LLM_AUTH",
-                            f"模型「{model.name}」鉴权失败（HTTP {code}），请检查 API Key：{detail}",
-                        )
-                    if code == 429:
-                        last_error = ServiceError(
-                            "LLM_RATE_LIMIT",
-                            f"模型「{model.name}」请求受限（HTTP 429）。",
-                            retryable=True,
-                        )
-                    elif code >= 500:
-                        last_error = ServiceError(
-                            "LLM_UPSTREAM",
-                            f"模型「{model.name}」上游暂时不可用（HTTP {code}）。",
-                            retryable=True,
-                        )
-                    elif code in {400, 404, 422}:
-                        raise ServiceError(
-                            "LLM_REQUEST_INVALID",
-                            f"模型「{model.name}」拒绝了请求（HTTP {code}）：{detail}",
-                        )
-                    else:
-                        raise ServiceError(
-                            "LLM_HTTP_ERROR",
-                            f"模型「{model.name}」返回 HTTP {code}：{detail}",
-                        )
+                    error = self._status_error(model, code, detail)
+                    if not error.retryable:
+                        raise error
+                    last_error = error
                 if attempt < self.tries - 1:
                     await self.sleep(min(4.0, 0.8 * (2**attempt)))
         assert last_error is not None
         raise last_error
+
+    @staticmethod
+    def _result_from_usage(
+        model: LLMModel,
+        text: str,
+        finish_reason: str | None,
+        usage: dict[str, Any],
+    ) -> LLMResult:
+        details = (
+            usage.get("completion_tokens_details")
+            if isinstance(usage.get("completion_tokens_details"), dict)
+            else {}
+        )
+        return LLMResult(
+            text=text,
+            model_id=model.id,
+            model_name=model.model_name,
+            provider=model.provider,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            finish_reason=finish_reason,
+            reasoning_tokens=int(details.get("reasoning_tokens") or 0),
+        )
+
+    @staticmethod
+    def _status_error(model: LLMModel, code: int, detail: str) -> ServiceError:
+        if code in {401, 403}:
+            return ServiceError(
+                "LLM_AUTH",
+                f"模型「{model.name}」鉴权失败（HTTP {code}），请检查 API Key：{detail}",
+            )
+        if code == 429:
+            return ServiceError(
+                "LLM_RATE_LIMIT",
+                f"模型「{model.name}」请求受限（HTTP 429）。",
+                retryable=True,
+            )
+        if code >= 500:
+            return ServiceError(
+                "LLM_UPSTREAM",
+                f"模型「{model.name}」上游暂时不可用（HTTP {code}）。",
+                retryable=True,
+            )
+        if code in {400, 404, 422}:
+            return ServiceError(
+                "LLM_REQUEST_INVALID",
+                f"模型「{model.name}」拒绝了请求（HTTP {code}）：{detail}",
+            )
+        return ServiceError(
+            "LLM_HTTP_ERROR",
+            f"模型「{model.name}」返回 HTTP {code}：{detail}",
+        )
+
+    async def _complete_streaming(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        model: LLMModel,
+        *,
+        timeout: float,
+    ) -> LLMResult:
+        """读取 MiMo 的 SSE 响应；宽松的总时长与严格的空闲读超时并用。"""
+
+        async with asyncio.timeout(max(STREAM_TOTAL_TIMEOUT_SECONDS, timeout * 2)):
+            async with client.stream("POST", url, headers=headers, json=payload) as response:
+                if response.status_code != 200:
+                    await response.aread()
+                    raise self._status_error(
+                        model, response.status_code, _error_message(response)
+                    )
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/event-stream" not in content_type:
+                    # 兼容忽略 stream 参数、仍返回整包 JSON 的网关；该分支没有
+                    # 持续增量可用于证明仍活着，继续遵守原本的单次总时长。
+                    await asyncio.wait_for(response.aread(), timeout=timeout)
+                    try:
+                        data = response.json()
+                    except ValueError as exc:
+                        raise ServiceError(
+                            "LLM_BAD_RESPONSE", "模型接口返回了非 JSON 响应。"
+                        ) from exc
+                    if not isinstance(data, dict):
+                        raise ServiceError("LLM_BAD_RESPONSE", "模型接口响应格式异常。")
+                    text, finish_reason = _response_text(data)
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    return self._result_from_usage(model, text, finish_reason, usage)
+                return await self._consume_stream(model, response)
+
+    async def _consume_stream(
+        self, model: LLMModel, response: httpx.Response
+    ) -> LLMResult:
+        pieces: list[str] = []
+        events = 0
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+        saw_done = False
+        async for line in response.aiter_lines():
+            text = line.strip()
+            if not text.startswith("data:"):
+                continue
+            data = text[5:].strip()
+            if not data:
+                continue
+            if data == "[DONE]":
+                saw_done = True
+                break
+            try:
+                event = json.loads(data)
+            except ValueError as exc:
+                raise ServiceError(
+                    "LLM_BAD_RESPONSE", "模型接口返回了无法解析的流式数据。"
+                ) from exc
+            if not isinstance(event, dict):
+                raise ServiceError("LLM_BAD_RESPONSE", "模型接口的流式事件格式异常。")
+            events += 1
+            if isinstance(event.get("error"), dict):
+                message = event["error"].get("message")
+                if isinstance(message, str):
+                    raise ServiceError(
+                        "LLM_UPSTREAM",
+                        f"模型「{model.name}」的流式响应返回错误：{message[:350]}",
+                        retryable=True,
+                    )
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+            choices = event.get("choices")
+            if not isinstance(choices, list):
+                continue
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                    pieces.append(delta["content"])
+                reason = choice.get("finish_reason")
+                if isinstance(reason, str):
+                    finish_reason = reason
+        if not saw_done and finish_reason is None and events:
+            raise ServiceError(
+                "LLM_BAD_RESPONSE",
+                f"模型「{model.name}」的流式响应意外中断。",
+                retryable=True,
+            )
+        result = "".join(pieces).strip()
+        if not result:
+            raise ServiceError(
+                "LLM_EMPTY_RESPONSE",
+                "模型返回了空内容；请确认该模型支持 Chat Completions，或稍后重试。",
+                retryable=True,
+            )
+        return self._result_from_usage(model, result, finish_reason, usage)
 
     async def _post_with_compat(
         self,

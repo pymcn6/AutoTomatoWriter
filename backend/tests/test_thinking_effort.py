@@ -547,6 +547,222 @@ def test_slow_trickle_response_is_aborted_at_total_request_timeout(
     assert elapsed < 0.5
 
 
+class _ChunkedSSEStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], delay: float = 0.0) -> None:
+        self.chunks = chunks
+        self.delay = delay
+
+    async def __aiter__(self) -> Any:
+        for chunk in self.chunks:
+            yield chunk
+            if self.delay:
+                await asyncio.sleep(self.delay)
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _sse_bytes(*events: dict[str, Any]) -> list[bytes]:
+    chunks = [
+        ("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode("utf-8")
+        for event in events
+    ]
+    chunks.append(b"data: [DONE]\n\n")
+    return chunks
+
+
+def test_xiaomi_stream_aggregates_deltas_usage_and_ignores_reasoning(
+    settings: Settings,
+) -> None:
+    calls: list[httpx.Request] = []
+    stream = _ChunkedSSEStream(
+        _sse_bytes(
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "  你", "reasoning_content": "不要当成正文"},
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"delta": {"content": "好。"}, "finish_reason": "stop"}]},
+            {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 9,
+                    "completion_tokens_details": {"reasoning_tokens": 2},
+                },
+            },
+        )
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            stream=stream,
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _model_row(settings, 19, "xiaomi", "phase")
+    result = asyncio.run(service.complete_with_model(model, MESSAGES, max_tokens=64))
+
+    assert result.text == "你好。"
+    assert result.finish_reason == "stop"
+    assert result.prompt_tokens == 20
+    assert result.completion_tokens == 9
+    assert result.reasoning_tokens == 2
+    assert len(calls) == 1
+    payload = json.loads(calls[0].content)
+    assert payload["stream"] is True
+    assert payload["thinking"] == {"type": "disabled"}
+    for unsupported in ("reasoning_effort", "max_tokens", "response_format"):
+        assert unsupported not in payload
+
+
+def test_xiaomi_stream_survives_longer_than_timeout_while_chunks_keep_arriving(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归生产长章节：单个流式请求总时长超过超时值，但增量从未中断。"""
+
+    monkeypatch.setattr(llm_module, "MIN_REQUEST_TIMEOUT_SECONDS", 0.1)
+    calls: list[httpx.Request] = []
+    chunks = _sse_bytes(
+        {"choices": [{"delta": {"content": "完整"}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": "初稿"}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": "。"}, "finish_reason": "stop"}]},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_ChunkedSSEStream(chunks, delay=0.05),
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _model_row(settings, 20, "xiaomi", "phase")
+    model.timeout_seconds = 0.1
+    started = time.monotonic()
+    result = asyncio.run(
+        service.complete_with_model(model, MESSAGES, max_tokens=64)
+    )
+    elapsed = time.monotonic() - started
+
+    assert result.text == "完整初稿。"
+    assert len(calls) == 1
+    assert elapsed > 0.1
+
+
+def test_xiaomi_stream_read_timeout_maps_to_timeout_without_retrying_all_attempts(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm_module, "MIN_REQUEST_TIMEOUT_SECONDS", 0.05)
+    calls: list[httpx.Request] = []
+    chunks = [
+        (
+            "data: "
+            + json.dumps(
+                {"choices": [{"delta": {"content": "生成到一半"}, "finish_reason": None}]},
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        ).encode("utf-8")
+    ]
+
+    class _StallingSSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield chunks[0]
+            # 真实连接中由 httpx 的空闲 read timeout 产生；传输层异常会被
+            # LLMService 归类为 LLM_TIMEOUT。这里模拟同一错误边界。
+            raise httpx.ReadTimeout("simulated stream read timeout")
+
+        async def aclose(self) -> None:
+            return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_StallingSSEStream(),
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _model_row(settings, 21, "xiaomi", "phase")
+    model.timeout_seconds = 0.05
+    started = time.monotonic()
+    with pytest.raises(ServiceError) as caught:
+        asyncio.run(
+            asyncio.wait_for(
+                service.complete_with_model(model, MESSAGES, max_tokens=64), timeout=2
+            )
+        )
+    elapsed = time.monotonic() - started
+
+    assert caught.value.code == "LLM_TIMEOUT"
+    assert len(calls) == 1
+    assert elapsed < 0.5
+
+
+def test_xiaomi_stream_total_ceiling_bounds_endless_keepalive(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm_module, "MIN_REQUEST_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(llm_module, "STREAM_TOTAL_TIMEOUT_SECONDS", 0.12)
+    calls: list[httpx.Request] = []
+
+    class _KeepaliveSSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            for _ in range(100):
+                yield b": keep-alive\n\n"
+                await asyncio.sleep(0.02)
+
+        async def aclose(self) -> None:
+            return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_KeepaliveSSEStream(),
+        )
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=1)
+    model = _model_row(settings, 23, "xiaomi", "phase")
+    model.timeout_seconds = 0.05
+    started = time.monotonic()
+    with pytest.raises(ServiceError) as caught:
+        asyncio.run(service.complete_with_model(model, MESSAGES, max_tokens=64))
+    elapsed = time.monotonic() - started
+
+    assert caught.value.code == "LLM_TIMEOUT"
+    assert len(calls) == 1
+    assert elapsed < 0.6
+
+
+def test_xiaomi_stream_status_errors_keep_existing_classification(
+    settings: Settings,
+) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+    service = LLMService(settings, transport=httpx.MockTransport(handler), tries=3)
+    model = _model_row(settings, 22, "xiaomi", "phase")
+    with pytest.raises(ServiceError) as caught:
+        asyncio.run(service.complete_with_model(model, MESSAGES, max_tokens=64))
+
+    assert caught.value.code == "LLM_AUTH"
+    assert len(calls) == 1
+
+
 class _RecordingLLM:
     """记录工作器传给 LLMService 的参数，并按预设失败以验证候选顺序。"""
 
