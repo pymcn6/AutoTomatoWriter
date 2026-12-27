@@ -471,3 +471,60 @@ def test_publication_cleans_heading_already_embedded_in_opening_by_v105():
     assert "你怕什么，本豪王怕你丑" not in snapshot.content_text
     assert snapshot.content_html.startswith("<p>防火门缝里那句“票，不够”落地时，车厢的灯全灭了。</p>")
     assert "第七章" not in snapshot.content_html
+
+
+def test_publication_snapshot_is_last_line_of_defense_against_repeated_long_paragraphs():
+    repeated = (
+        "检票小诡的爪子按在第六个名字上，没有挪开。它的指甲很短，边缘磨得发亮，"
+        "按下去的时候布面陷出一个浅坑，红线跟着绷紧。"
+    )
+    markdown = (
+        "# 第十八章 重复示例\n\n"
+        "## 章首引子\n\n"
+        f"> {repeated}\n\n"
+        "## 正文\n\n"
+        "林沂把票根翻到背面，看见了刚出现的红字。\n\n"
+        f"{repeated}\n\n"
+        "列车重新启动，他攥紧那张票根没有回头。\n"
+    )
+    snapshot = build_publication(
+        SimpleNamespace(id=1),
+        SimpleNamespace(id=18, chapter_number=18, title="重复示例", content_md=markdown),
+    )
+
+    assert snapshot.content_text.count(repeated) == 1
+    assert snapshot.content_html.count(repeated) == 1
+    assert "林沂把票根翻到背面" in snapshot.content_text
+    assert "列车重新启动" in snapshot.content_text
+    assert snapshot.title == "第十八章 重复示例"
+
+
+def test_publication_removes_long_repeated_paragraphs_from_legacy_snapshot_source():
+    repeated = (
+        "检票小诡的爪子按在第六个名字上，没有挪开。它的指甲很短，边缘磨得发亮，"
+        "按下去的时候布面陷出一个浅坑，红线跟着绷紧。"
+    )
+    markdown = (
+        "# 第十八章 棉袄内衬上的名字\n\n"
+        "## 本章概要\n\n"
+        "- **本章悬念**：概要里的钩子不能进入公开正文。\n\n"
+        "## 章首引子\n\n"
+        "> 引子只出现一次。\n\n"
+        "## 正文\n\n"
+        f"{repeated}\n故事继续向前推进。\n{repeated}\n"
+        "这是新的收束段落。\n\n"
+        "## 章节备注\n\n"
+        "- 本章悬念：备注里的钩子也不能进入公开正文。\n"
+    )
+
+    snapshot = build_publication(
+        SimpleNamespace(id=1),
+        SimpleNamespace(id=18, chapter_number=18, title="棉袄内衬上的名字", content_md=markdown),
+    )
+
+    assert snapshot.content_text.count(repeated) == 1
+    assert snapshot.content_html.count(repeated) == 1
+    assert snapshot.content_text.index("故事继续") < snapshot.content_text.index("这是新的收束段落")
+    # 概要/备注里的钩子不参与公开正文，不能误判成跨区重复或泄漏到快照。
+    assert "概要里的钩子" not in snapshot.content_text
+    assert "备注里的钩子" not in snapshot.content_text

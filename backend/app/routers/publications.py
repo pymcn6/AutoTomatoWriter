@@ -40,8 +40,14 @@ def _wake_publications(request: Request) -> None:
         worker.wake_publications()
 
 
-def _requeue(pub: Publication) -> None:
+def _requeue(pub: Publication, book: Book, chapter: Chapter) -> None:
+    fresh = build_publication(book, chapter)
     now = utcnow()
+    pub.title = fresh.title
+    # 老版本保存的快照可能已经含重复正文；重试前从当前章稿重建并去重，
+    # 不改动已完成章稿，也不重发已经成功发布的章节。
+    pub.content_text = fresh.content_text
+    pub.content_html = fresh.content_html
     pub.status = "queued"
     pub.error_code = None
     pub.error_message = None
@@ -112,7 +118,7 @@ def publish_chapter(
         return JSONResponse(publication_detail(pub), status_code=200)
     if pub.status == "needs_attention":
         raise ApiError(409, "CONFIRMATION_REQUIRED", _CONFIRM_MESSAGE, extra={"requires_confirmation": True})
-    _requeue(pub)
+    _requeue(pub, book, chapter)
     db.commit()
     db.refresh(pub)
     _wake_publications(request)
@@ -146,7 +152,7 @@ def retry_publication(
     if book is None or chapter.book_id != book.id:
         raise ApiError(409, "CHAPTER_NOT_IN_CURRENT_PLAN", "章节所属作品已变化，不能重试发布。")
     _ensure_chapter_on_current_plan(book, chapter)
-    _requeue(pub)
+    _requeue(pub, book, chapter)
     db.commit()
     db.refresh(pub)
     _wake_publications(request)
@@ -218,7 +224,7 @@ def publish_book(
         # 已发布成功、已排队或结果待核对的记录不会在这里被自动重试。
         if pub.status in ("published", "queued", "publishing", "needs_attention"):
             continue
-        _requeue(pub)
+        _requeue(pub, book, chapter)
         db.commit()
         db.refresh(pub)
         queued.append(pub)

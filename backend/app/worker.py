@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -34,6 +35,12 @@ from .services.fanqie import (
     FanqieService,
     chapter_markdown_to_plain_text,
     plain_text_to_html,
+)
+from .services.content_quality import (
+    PROSE_FIELDS,
+    clean_prose_fields,
+    find_duplicate_paragraphs,
+    remove_duplicate_paragraphs,
 )
 from .services.llm import LLMResult, LLMService, resolve_route_candidates
 from .services.novel import (
@@ -87,6 +94,9 @@ def build_publication(book: Book, chapter: Chapter, *, job_id: int | None = None
     plain = strip_leading_chapter_headings(
         chapter_markdown_to_plain_text(chapter.content_md or "")
     )
+    # 发布快照是最后一道防线：即使旧稿绕过了生成阶段的去重，也绝不把
+    # 番茄 -3026 会拒绝的重复长段落发给平台。保留首次出现，短对白不受影响。
+    plain, _ = remove_duplicate_paragraphs(plain)
     return Publication(
         book_id=book.id,
         chapter_id=chapter.id,
@@ -1170,6 +1180,153 @@ class JobWorker:
             return await self._publish_for_job(job_id, number)
         return None
 
+    def _deduplicate_draft(
+        self, draft: DraftPayload | DraftRevision
+    ) -> tuple[DraftPayload | DraftRevision, list[Any]]:
+        """Deterministically drop later copies of long paragraphs from model prose."""
+
+        cleaned, removed = clean_prose_fields(
+            {name: str(getattr(draft, name) or "") for name in PROSE_FIELDS}
+        )
+        if not removed:
+            return draft, []
+        return draft.model_copy(update=cleaned), removed
+
+    def _log_duplicate_cleanup(
+        self,
+        job_id: int,
+        number: int,
+        stage: str,
+        removed: list[Any],
+        *,
+        step: str,
+    ) -> None:
+        if not removed:
+            return
+        self._log_event(
+            job_id,
+            step,
+            f"第{number}章{stage}含 {len(removed)} 个重复长段落，"
+            "已移除后续副本并保留首次出现；不会把重复正文保存或提交发布。",
+            level="warning",
+            chapter_number=number,
+        )
+
+    async def _repair_duplicate_prose(self, job_id: int, number: int) -> bool:
+        """One-time repair for chapters completed by versions without prose deduplication."""
+
+        with self.session_factory() as db:
+            job = db.get(Job, job_id)
+            if job is None or job.status != "running":
+                return False
+            book = db.get(Book, job.book_id)
+            chapter = self._get_chapter(db, job.book_id, number)
+            if book is None or chapter is None or chapter.status != "completed":
+                return False
+            if chapter.publication is not None and chapter.publication.status in (
+                "published",
+                "publishing",
+                "needs_attention",
+            ):
+                return False
+            current_markdown = chapter.content_md or ""
+            duplicates = find_duplicate_paragraphs(
+                chapter_markdown_to_plain_text(current_markdown)
+            )
+            if not duplicates:
+                return False
+            book_snapshot = book
+            chapter_title = chapter.title
+            min_words = int(book.min_words_per_chapter)
+            draft_data = dict(chapter.draft_json or {})
+        if not draft_data:
+            self._log_event(
+                job_id,
+                "validation",
+                f"第{number}章发布前发现 {len(duplicates)} 个重复长段落，"
+                "但缺少可重建的结构化草稿；发布快照会自动去重，原章稿未改动。",
+                level="warning",
+                chapter_number=number,
+            )
+            return False
+        try:
+            parsed = DraftRevision.model_validate(draft_data)
+        except ValueError:
+            self._log_event(
+                job_id,
+                "validation",
+                f"第{number}章发布前发现重复长段落，但结构化草稿无法读取；"
+                "发布快照会自动去重，原章稿未改动。",
+                level="warning",
+                chapter_number=number,
+            )
+            return False
+        cleaned, removed = self._deduplicate_draft(parsed)
+        if not isinstance(cleaned, DraftRevision):
+            return False
+        candidate_markdown = render_chapter(cleaned, number, chapter_title)
+        remaining = find_duplicate_paragraphs(
+            chapter_markdown_to_plain_text(candidate_markdown)
+        )
+        if remaining:
+            raise ServiceError(
+                "DUPLICATE_PARAGRAPHS",
+                f"第{number}章去除重复长段落后仍检测到重复正文，已停止发布，未提交番茄。",
+                needs_attention=True,
+            )
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", suffix=".md", delete=False
+        ) as handle:
+            handle.write(candidate_markdown)
+            candidate_path = Path(handle.name)
+        try:
+            wc = await self.wordcount.count(candidate_path, min_words)
+        finally:
+            candidate_path.unlink(missing_ok=True)
+        if not wc.passed:
+            raise ServiceError(
+                "WORD_COUNT_UNMET",
+                f"第{number}章去除 {len(removed)} 个重复长段落后有效字数 {wc.word_count}，"
+                f"低于最低要求 {min_words} 字；原章稿保留，未提交番茄，请继续修订。",
+            )
+        with self.session_factory() as db:
+            begin_write(db)
+            job = db.get(Job, job_id)
+            book = db.get(Book, book_snapshot.id)
+            chapter = self._get_chapter(db, book_snapshot.id, number)
+            if job is None or job.status != "running" or book is None or chapter is None:
+                return False
+            if (
+                not book.plan_approved
+                or not plan_is_current(book)
+                or not chapter_in_current_plan(book, number)
+            ):
+                raise ServiceError(
+                    "PLAN_STALE",
+                    f"第{number}章去重期间规划已失效，修订稿未保存、未发布。",
+                    needs_attention=True,
+                )
+            self.workspace.write_chapter(book, chapter, candidate_markdown)
+            chapter.content_md = candidate_markdown
+            chapter.draft_json = cleaned.model_dump(exclude={"change_note"})
+            chapter.word_count = wc.word_count
+            chapter.word_count_pass = True
+            chapter.last_error = None
+            db.add(
+                JobEvent(
+                    job_id=job_id,
+                    chapter_number=number,
+                    level="warning",
+                    step="validation",
+                    message=(
+                        f"第{number}章发布前发现并移除 {len(removed)} 个重复长段落的后续副本，"
+                        f"保留首次出现；去重后有效字数 {wc.word_count} 字，达到最低要求 {min_words} 字。"
+                    ),
+                )
+            )
+            db.commit()
+        return True
+
     async def _write_chapter(self, job_id: int, number: int) -> str | None:
         with self.session_factory() as db:
             job = db.get(Job, job_id)
@@ -1243,6 +1400,11 @@ class JobWorker:
         if draft is None:
             raise last_error or ServiceError("DRAFT_INVALID", f"第{number}章初稿无效。")
 
+        cleaned_draft, removed = self._deduplicate_draft(draft)
+        draft = cast(DraftPayload, cleaned_draft)
+        self._log_duplicate_cleanup(
+            job_id, number, "初稿", removed, step="writer"
+        )
         markdown = render_chapter(draft, number, chapter_title)
         path = self._save_chapter_draft(
             book_id,
@@ -1348,6 +1510,7 @@ class JobWorker:
                 "required_words": required_words if revision > 1 else 0,
             }
             revision_model: DraftRevision | None = None
+            removed_for_revision: list[Any] = []
             last_error = None
             for attempt in range(2):
                 result = await self._llm(
@@ -1360,26 +1523,44 @@ class JobWorker:
                     raise ServiceError("MODEL_NOT_CONFIGURED", "尚未配置可用于修订的模型。")
                 try:
                     if revision == 1:
-                        revision_model = cast(
+                        parsed_revision = cast(
                             DraftRevision,
                             parse_model(DraftRevision, result.text, context=f"第{number}章修订稿"),
                         )
+                        cleaned_revision, removed_for_revision = self._deduplicate_draft(
+                            parsed_revision
+                        )
+                        revision_model = cast(DraftRevision, cleaned_revision)
                     else:
                         addition = cast(
                             DraftAddition,
                             parse_model(DraftAddition, result.text, context=f"第{number}章新增段落"),
                         )
-                        original_body = str(current_draft.get("body") or "").strip()
                         addition_text = addition.addition.strip()
-                        if not addition_text or addition_text in original_body:
+                        base_parsed = DraftRevision.model_validate(current_draft)
+                        base_cleaned, base_removed = self._deduplicate_draft(base_parsed)
+                        if not isinstance(base_cleaned, DraftRevision):
+                            raise ServiceError("DRAFT_INVALID", f"第{number}章当前草稿无法读取。")
+                        original_body = base_cleaned.body.strip()
+                        if not addition_text:
                             raise ServiceError(
                                 "LLM_SCHEMA_INVALID",
-                                f"第{number}章新增段落为空或与现有正文重复，未写入。",
+                                f"第{number}章新增段落为空，未写入。",
                             )
-                        merged = dict(current_draft)
+                        merged = base_cleaned.model_dump(exclude={"change_note"})
                         merged["body"] = f"{original_body}\n\n{addition_text}".strip()
                         merged["change_note"] = addition.change_note
-                        revision_model = DraftRevision.model_validate(merged)
+                        merged_revision = DraftRevision.model_validate(merged)
+                        cleaned_revision, added_removed = self._deduplicate_draft(merged_revision)
+                        if not isinstance(cleaned_revision, DraftRevision):
+                            raise ServiceError("DRAFT_INVALID", f"第{number}章修订稿无法读取。")
+                        if cleaned_revision.body.strip() == original_body:
+                            raise ServiceError(
+                                "LLM_SCHEMA_INVALID",
+                                f"第{number}章新增段落只包含已写过的内容，没有新增正文，未写入。",
+                            )
+                        revision_model = cleaned_revision
+                        removed_for_revision = base_removed + added_removed
                     break
                 except ServiceError as exc:
                     last_error = exc
@@ -1414,6 +1595,13 @@ class JobWorker:
                 chapter.retry_count = int(chapter.retry_count or 0) + 1
                 chapter.word_count_pass = False
                 db.commit()
+            self._log_duplicate_cleanup(
+                job_id,
+                number,
+                "修订稿" if revision == 1 else "补写稿",
+                removed_for_revision,
+                step="repair",
+            )
             self._update_job(job_id, current_stage=f"校验第{number}章字数")
             wc = await self.wordcount.count(path, min_words)
             self._store_word_count(book_id, number, wc)
@@ -1531,6 +1719,7 @@ class JobWorker:
         # 内容仍能通过结构校验；这里以原文备注为准，绝不随候选覆盖。
         original_notes = ChapterNotes.model_validate(current_draft.get("notes") or {})
         polished: DraftRevision | None = None
+        removed_for_polish: list[Any] = []
         last_error = ""
         for _attempt in range(2):
             try:
@@ -1551,7 +1740,11 @@ class JobWorker:
                     DraftRevision,
                     parse_model(DraftRevision, result.text, context=f"第{number}章自然叙事审校稿"),
                 )
-                polished = parsed_polished.model_copy(update={"notes": original_notes})
+                candidate_polished = parsed_polished.model_copy(update={"notes": original_notes})
+                cleaned_polished, removed_for_polish = self._deduplicate_draft(
+                    candidate_polished
+                )
+                polished = cast(DraftRevision, cleaned_polished)
                 break
             except ServiceError as exc:
                 last_error = str(exc.message).replace("\n", " ")[:300]
@@ -1629,6 +1822,9 @@ class JobWorker:
             chapter.word_count_pass = False
             db.commit()
         self._store_word_count(book_snapshot.id, number, candidate_wc)
+        self._log_duplicate_cleanup(
+            job_id, number, "审校稿", removed_for_polish, step="polish"
+        )
         self._log_event(
             job_id,
             "polish",
@@ -1806,6 +2002,7 @@ class JobWorker:
         state = self._checkpoint(job_id)
         if state:
             return state
+        await self._repair_duplicate_prose(job_id, number)
         pub_id: int | None = None
         cancel_seen = False
         with self.session_factory() as db:
@@ -1861,6 +2058,10 @@ class JobWorker:
                     pub_id = pub.id
                 elif pub.status in ("failed", "cancelled"):
                     previous_error = pub.error_message or pub.error_code or "未说明原因"
+                    fresh = build_publication(book, chapter, job_id=job_id)
+                    pub.title = fresh.title
+                    pub.content_text = fresh.content_text
+                    pub.content_html = fresh.content_html
                     pub.status = "queued"
                     pub.job_id = job_id
                     pub.error_code = None
@@ -1880,6 +2081,17 @@ class JobWorker:
                     db.commit()
                     pub_id = pub.id
                 else:
+                    if pub.status == "queued":
+                        fresh = build_publication(book, chapter, job_id=job_id)
+                        if (
+                            fresh.content_text != pub.content_text
+                            or fresh.title != pub.title
+                        ):
+                            pub.title = fresh.title
+                            pub.content_text = fresh.content_text
+                            pub.content_html = fresh.content_html
+                            pub.updated_at = utcnow()
+                            db.commit()
                     pub_id = pub.id
         if cancel_seen:
             return self._checkpoint(job_id) or "cancelled"

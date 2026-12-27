@@ -22,8 +22,10 @@ from app.bootstrap import initial_code_path
 from app.config import Settings
 from app.errors import ServiceError
 from app.main import create_app
-from app.models import Book, Chapter, Job, Publication, utcnow
+from app.models import Book, Chapter, Job, JobEvent, Publication, utcnow
 from app.services.llm import LLMResult, LLMService
+from app.services.mock_llm import mock_content
+from app.services.novel import DraftRevision, render_chapter
 from app.services.wordcount import WordCountResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -968,6 +970,346 @@ def test_word_count_repair_appends_only_new_prose_and_accumulates(tmp_path: Path
         assert "只新增正文段落" in messages
         assert "第1章第 2 次补写完成" in messages
         assert world.calls == []
+
+
+def test_duplicate_only_addition_is_rejected_and_retried_without_appending(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=0.5)
+
+    class DuplicateAdditionLLM(LLMService):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings)
+            self.addition_calls = 0
+
+        async def complete_with_model(
+            self,
+            model,
+            messages,
+            *,
+            mock_kind: str = "test",
+            mock_context: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> LLMResult:
+            if mock_kind == "addition":
+                self.addition_calls += 1
+                if self.addition_calls == 1:
+                    # 模拟 -3026 的真实触发方式：只把当前章节开头的长段落
+                    # 再一次放进 addition，整份返回文本并不等于旧 body。
+                    draft = json.loads(mock_content("draft", {"chapter_number": 1}))
+                    old_paragraph = draft["body"].split("\n\n")[0]
+                    return LLMResult(
+                        text=json.dumps(
+                            {"addition": old_paragraph, "change_note": "重复已有段落"},
+                            ensure_ascii=False,
+                        ),
+                        model_id=1,
+                        model_name="mock",
+                        provider="mock",
+                        finish_reason="stop",
+                    )
+            return await super().complete_with_model(
+                model,
+                messages,
+                mock_kind=mock_kind,
+                mock_context=mock_context,
+                **kwargs,
+            )
+
+    llm = DuplicateAdditionLLM(settings)
+    app = build_app(settings, world, wc, llm=llm, retries=3)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="拒绝重复补写测试", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"failed", "completed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        assert llm.addition_calls == 2
+        messages = "\n".join(event["message"] for event in done["events"])
+        assert "新增段落只包含已写过的内容，没有新增正文，未写入" in messages
+        assert "正在重试" in messages
+
+        detail = client.get(f"/api/books/{book_id}").json()
+        chapter = detail["chapters"][0]
+        assert chapter["status"] == "completed" and chapter["word_count_pass"] is True
+        assert chapter["retry_count"] == 2
+        content = client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"]
+        assert content.count("这是第1章的演示正文。") == 1
+        assert content.count("第1章第2轮补写的第1个细节") == 1
+        assert world.calls == []
+
+
+def test_mixed_addition_keeps_only_new_prose_and_logs_duplicate_cleanup(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=0.5)
+    llm = LLMService(settings)
+    kinds: list[str] = []
+    original = llm.complete_with_model
+    first_draft = json.loads(mock_content("draft", {"chapter_number": 1}))
+    existing_paragraph = first_draft["body"].split("\n\n")[0]
+    normal_addition = json.loads(
+        mock_content("addition", {"chapter_number": 1, "required_words": 700, "revision": 2})
+    )["addition"]
+
+    async def copying_once(*args: Any, **kwargs: Any) -> LLMResult:
+        kind = kwargs.get("mock_kind", "test")
+        kinds.append(kind)
+        if kind == "addition":
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "addition": f"{existing_paragraph}\n\n{normal_addition}",
+                        "change_note": "夹带旧段",
+                    },
+                    ensure_ascii=False,
+                ),
+                model_id=1,
+                model_name="mock",
+                provider="mock",
+                finish_reason="stop",
+            )
+        return await original(*args, **kwargs)
+
+    llm.complete_with_model = copying_once  # type: ignore[method-assign]
+    app = build_app(settings, world, wc, llm=llm, retries=3)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        book = create_book(client, title="混合补写去重", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"failed", "completed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        assert kinds == ["plan", "plan", "calendar", "draft", "expand", "addition", "polish", "summary"], kinds
+
+        content = client.get(f"/api/books/{book_id}/chapters/1").json()["content_md"]
+        assert content.count(existing_paragraph) == 1
+        assert content.count("这是第1章第2轮补写的第1个细节") == 1
+        messages = "\n".join(event["message"] for event in done["events"])
+        assert "第1章补写稿含 1 个重复长段落" in messages
+        assert "保留首次出现" in messages
+        assert world.calls == []
+
+
+def test_failed_publication_retry_refreshes_stale_snapshot_and_removes_duplicates(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧快照重试保护", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            assert chapter is not None and chapter.draft_json is not None
+            duplicated = str(chapter.draft_json["body"]).split("\n\n")[0]
+            original_markdown = chapter.content_md or ""
+            notes_at = original_markdown.index("## 章节备注")
+            chapter.content_md = (
+                original_markdown[:notes_at]
+                + duplicated
+                + "\n\n"
+                + duplicated
+                + "\n\n"
+                + original_markdown[notes_at:]
+            )
+            chapter_title = chapter.title
+            pub = Publication(
+                book_id=book_id,
+                chapter_id=chapter.id,
+                title="旧快照标题",
+                content_text="旧快照正文",
+                content_html="<p>旧快照正文</p>",
+                status="failed",
+                attempts=1,
+                error_code="FANQIE_API_ERROR",
+                error_message="文章内容有大段落重复",
+                queued_at=utcnow(),
+            )
+            db.add(pub)
+            db.commit()
+            pub_id = pub.id
+
+        retried = client.post(f"/api/publications/{pub_id}/retry", headers=H)
+        assert retried.status_code == 200, retried.text
+        published = wait_publication(client, book_id, 1, {"published"}, timeout=30.0)
+        assert published["attempts"] == 2
+        sent = world.kind_calls("publish_article")[-1][1]
+        assert sent["title"] == f"第一章 {chapter_title}"
+        assert sent["content_html"].count(duplicated) == 1
+        assert "旧快照" not in sent["content_html"]
+        with app.state.session_factory() as db:
+            stored = db.get(Publication, pub_id)
+            assert stored is not None and stored.status == "published"
+            assert stored.title == f"第一章 {chapter_title}"
+            assert stored.content_text.count(duplicated) == 1
+            assert stored.content_html.count(duplicated) == 1
+            assert "旧快照" not in stored.content_text
+
+
+def test_publish_repairs_legacy_completed_chapter_before_auto_publishing(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧章自动修复", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        first_job = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, first_job, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            book_row = db.get(Book, book_id)
+            assert chapter is not None and chapter.draft_json is not None and book_row is not None
+            draft_data = dict(chapter.draft_json)
+            duplicated = str(draft_data["body"]).split("\n\n")[0]
+            draft_data["body"] = f"{draft_data['body']}\n\n{duplicated}"
+            chapter.draft_json = draft_data
+            original_markdown = chapter.content_md or ""
+            notes_at = original_markdown.index("## 章节备注")
+            chapter.content_md = (
+                original_markdown[:notes_at]
+                + duplicated
+                + "\n\n"
+                + original_markdown[notes_at:]
+            )
+            job = Job(
+                book_id=book_id,
+                status="running",
+                auto_publish=True,
+                plan_approved=True,
+                plan_input_hash=book_row.plan_input_hash,
+            )
+            db.add(job)
+            db.commit()
+            repair_job_id = job.id
+
+        worker = app.state.worker
+        assert asyncio.run(worker._repair_duplicate_prose(repair_job_id, 1)) is True
+        assert asyncio.run(worker._repair_duplicate_prose(repair_job_id, 1)) is False
+        with app.state.session_factory() as db:
+            repaired = db.get(Chapter, chapter.id)
+            assert repaired is not None and repaired.draft_json is not None
+            assert repaired.content_md is not None
+            assert repaired.content_md.count(duplicated) == 1
+            assert str(repaired.draft_json["body"]).count(duplicated) == 1
+            assert repaired.word_count_pass is True
+            assert repaired.last_error is None
+            events = list(db.scalars(select(JobEvent).where(JobEvent.job_id == repair_job_id)))
+            assert any(
+                event.step == "validation" and "发布前发现并移除 1 个重复长段落" in event.message
+                for event in events
+            )
+        assert world.calls == []
+
+
+def test_legacy_completed_chapter_is_repaired_once_before_publish(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧稿发布前修复", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            job = db.get(Job, job_id)
+            assert chapter is not None and job is not None
+            original_content = chapter.content_md
+            assert original_content and chapter.draft_json
+            original_draft = dict(chapter.draft_json)
+            repeated = str(original_draft["body"]).split("\n\n")[0]
+            assert len([char for char in repeated if char.isalnum()]) >= 30
+            duplicated_draft = dict(original_draft)
+            duplicated_draft["body"] = f"{original_draft['body']}\n\n{repeated}"
+            legacy = DraftRevision.model_validate(duplicated_draft)
+            chapter.draft_json = duplicated_draft
+            chapter.content_md = render_chapter(legacy, 1, chapter.title)
+            job.status = "running"
+            db.commit()
+
+        repaired = asyncio.run(app.state.worker._repair_duplicate_prose(job_id, 1))
+
+        assert repaired is True
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            assert chapter is not None
+            assert chapter.content_md == original_content
+            assert chapter.draft_json is not None
+            assert chapter.draft_json["body"] == original_draft["body"]
+            assert chapter.word_count_pass is True
+            events = list(db.scalars(select(JobEvent).where(JobEvent.job_id == job_id)))
+            assert any("发布前发现并移除 1 个重复长段落" in event.message for event in events)
+        assert world.calls == []
+
+
+def test_manual_retry_refreshes_stale_failed_publication_snapshot(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧快照重试", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            assert chapter is not None and chapter.content_md
+            repeated = str((chapter.draft_json or {})["body"]).split("\n\n")[0]
+            chapter_title = chapter.title
+            # 模拟旧版留存的重复章稿与失败发布快照；重试必须从当前章稿重建。
+            chapter.content_md = chapter.content_md.replace(
+                "## 章节备注", f"{repeated}\n\n## 章节备注", 1
+            )
+            stale = Publication(
+                book_id=book_id,
+                chapter_id=chapter.id,
+                platform="fanqie",
+                title="旧快照标题",
+                content_html=f"<p>{repeated}</p><p>{repeated}</p>",
+                content_text=f"{repeated}\n\n{repeated}",
+                status="failed",
+                error_code="FANQIE_API_ERROR",
+                error_message="文章内容有大段落重复",
+                attempts=1,
+            )
+            db.add(stale)
+            db.commit()
+            stale_id = stale.id
+
+        retried = client.post(f"/api/publications/{stale_id}/retry", headers=H)
+        assert retried.status_code == 200, retried.text
+        published = wait_publication(client, book_id, 1, {"published"}, timeout=30.0)
+
+        assert published["attempts"] == 2
+        call = world.kind_calls("publish_article")[0][1]
+        assert call["title"] == f"第一章 {chapter_title}"
+        assert call["content_html"].count(repeated) == 1
+        assert "旧快照标题" not in call["content_html"]
 
 
 def test_worker_fails_when_required_model_route_missing(tmp_path: Path) -> None:
