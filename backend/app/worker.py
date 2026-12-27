@@ -50,6 +50,7 @@ from .services.novel import (
     DraftAddition,
     DraftPayload,
     DraftRevision,
+    LegacyDraftRevision,
     book_title_for_platform,
     chapter_relative_path,
     chapter_title_for_platform,
@@ -1181,8 +1182,8 @@ class JobWorker:
         return None
 
     def _deduplicate_draft(
-        self, draft: DraftPayload | DraftRevision
-    ) -> tuple[DraftPayload | DraftRevision, list[Any]]:
+        self, draft: DraftPayload | DraftRevision | LegacyDraftRevision
+    ) -> tuple[DraftPayload | DraftRevision | LegacyDraftRevision, list[Any]]:
         """Deterministically drop later copies of long paragraphs from model prose."""
 
         cleaned, removed = clean_prose_fields(
@@ -1252,17 +1253,20 @@ class JobWorker:
         try:
             parsed = DraftRevision.model_validate(draft_data)
         except ValueError:
-            self._log_event(
-                job_id,
-                "validation",
-                f"第{number}章发布前发现重复长段落，但结构化草稿无法读取；"
-                "发布快照会自动去重，原章稿未改动。",
-                level="warning",
-                chapter_number=number,
-            )
-            return False
+            try:
+                parsed = LegacyDraftRevision.model_validate(draft_data)
+            except ValueError:
+                self._log_event(
+                    job_id,
+                    "validation",
+                    f"第{number}章发布前发现重复长段落，但结构化草稿无法读取；"
+                    "发布快照会自动去重，原章稿未改动。",
+                    level="warning",
+                    chapter_number=number,
+                )
+                return False
         cleaned, removed = self._deduplicate_draft(parsed)
-        if not isinstance(cleaned, DraftRevision):
+        if not isinstance(cleaned, (DraftRevision, LegacyDraftRevision)):
             return False
         candidate_markdown = render_chapter(cleaned, number, chapter_title)
         remaining = find_duplicate_paragraphs(

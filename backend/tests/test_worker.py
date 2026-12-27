@@ -1262,6 +1262,99 @@ def test_legacy_completed_chapter_is_repaired_once_before_publish(tmp_path: Path
         assert world.calls == []
 
 
+def test_legacy_completed_chapter_with_blank_hook_is_repaired_before_publish(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧稿空悬念兼容修复", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            job = db.get(Job, job_id)
+            assert chapter is not None and job is not None
+            original_draft = dict(chapter.draft_json or {})
+            original_body = str(original_draft["body"])
+            repeated = original_body.split("\n\n")[0]
+            assert len("".join(char for char in repeated if char.isalnum())) >= 30
+            # v1.0.8 生产旧稿存在空 ending_hook；不能因此跳过去重与真实字数复验。
+            legacy = DraftRevision.model_validate(original_draft).model_copy(
+                update={"ending_hook": "", "body": f"{original_body}\n\n{repeated}"}
+            )
+            chapter.draft_json = legacy.model_dump(exclude={"change_note"})
+            chapter.content_md = render_chapter(legacy, 1, chapter.title)
+            job.status = "running"
+            db.commit()
+
+        repaired = asyncio.run(app.state.worker._repair_duplicate_prose(job_id, 1))
+
+        assert repaired is True
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            assert chapter is not None and chapter.draft_json is not None
+            assert chapter.draft_json["ending_hook"] == ""
+            assert str(chapter.draft_json["body"]).count(repeated) == 1
+            assert chapter.content_md and chapter.content_md.count(repeated) == 1
+            assert chapter.word_count_pass is True
+        assert world.calls == []
+
+
+def test_legacy_repair_accepts_completed_draft_without_ending_hook(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    world = FanqieWorld()
+    wc = FakeWordCount(factor=1.0)
+    app = build_app(settings, world, wc)
+    with TestClient(app) as client:
+        login(client, settings)
+        configure_mock_routes(client)
+        configure_fanqie(client)
+        book = create_book(client, title="旧草稿兼容修复", total_chapters=1, auto_publish=False)
+        book_id = book["id"]
+        job_id = client.post(f"/api/books/{book_id}/jobs", headers=H).json()["id"]
+        done = wait_job(client, job_id, {"completed", "failed"}, timeout=60.0)
+        assert done["status"] == "completed", done
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            job = db.get(Job, job_id)
+            assert chapter is not None and job is not None and chapter.draft_json
+            original_draft = dict(chapter.draft_json)
+            repeated = str(original_draft["body"]).split("\n\n")[0]
+            legacy = DraftRevision.model_validate(original_draft).model_copy(
+                update={
+                    "body": f"{original_draft['body']}\n\n{repeated}",
+                    "ending_hook": "",
+                }
+            )
+            chapter.draft_json = legacy.model_dump()
+            chapter.content_md = render_chapter(legacy, 1, chapter.title)
+            job.status = "running"
+            db.commit()
+            chapter_id = chapter.id
+
+        repaired = asyncio.run(app.state.worker._repair_duplicate_prose(job_id, 1))
+
+        assert repaired is True
+        with app.state.session_factory() as db:
+            chapter = db.get(Chapter, chapter_id)
+            assert chapter is not None and chapter.draft_json is not None
+            assert chapter.draft_json["ending_hook"] == ""
+            assert str(chapter.draft_json["body"]).count(repeated) == 1
+            assert chapter.content_md is not None and chapter.content_md.count(repeated) == 1
+            assert chapter.word_count_pass is True
+            events = list(db.scalars(select(JobEvent).where(JobEvent.job_id == job_id)))
+            assert any("发布前发现并移除 1 个重复长段落" in event.message for event in events)
+        assert world.calls == []
+
+
 def test_manual_retry_refreshes_stale_failed_publication_snapshot(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     world = FanqieWorld()

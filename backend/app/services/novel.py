@@ -114,6 +114,18 @@ class DraftRevision(BaseModel):
     change_note: str = Field(default="", max_length=500)
 
 
+class LegacyDraftRevision(BaseModel):
+    """兼容读取旧版已完成草稿；只用于去重修复，不校验新模型输出。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    opening: str = ""
+    body: str = ""
+    ending_hook: str = ""
+    notes: ChapterNotes = Field(default_factory=ChapterNotes)
+    change_note: str = ""
+
+
 class DraftAddition(BaseModel):
     """只补写尚未达到字数要求时新增的正文段落，避免重新输出整章。"""
 
