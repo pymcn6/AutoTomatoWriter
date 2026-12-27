@@ -1371,13 +1371,20 @@ def test_manual_retry_refreshes_stale_failed_publication_snapshot(tmp_path: Path
         assert done["status"] == "completed", done
         with app.state.session_factory() as db:
             chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
-            assert chapter is not None and chapter.content_md
-            repeated = str((chapter.draft_json or {})["body"]).split("\n\n")[0]
+            assert chapter is not None and chapter.content_md and chapter.draft_json
+            repeated = str(chapter.draft_json["body"]).split("\n\n")[0]
+            assert len([char for char in repeated if char.isalnum()]) >= 30
             chapter_title = chapter.title
-            # 模拟旧版留存的重复章稿与失败发布快照；重试必须从当前章稿重建。
-            chapter.content_md = chapter.content_md.replace(
-                "## 章节备注", f"{repeated}\n\n## 章节备注", 1
+            # 模拟旧版留存的重复结构化草稿、空悬念和失败快照；手动重试也必须
+            # 真正修复原章稿，而不是只临时清洗发布快照。
+            legacy = DraftRevision.model_validate(chapter.draft_json).model_copy(
+                update={
+                    "body": f"{chapter.draft_json['body']}\n\n{repeated}",
+                    "ending_hook": "",
+                }
             )
+            chapter.draft_json = legacy.model_dump(exclude={"change_note"})
+            chapter.content_md = render_chapter(legacy, 1, chapter_title)
             stale = Publication(
                 book_id=book_id,
                 chapter_id=chapter.id,
@@ -1403,6 +1410,13 @@ def test_manual_retry_refreshes_stale_failed_publication_snapshot(tmp_path: Path
         assert call["title"] == f"第一章 {chapter_title}"
         assert call["content_html"].count(repeated) == 1
         assert "旧快照标题" not in call["content_html"]
+        with app.state.session_factory() as db:
+            chapter = db.scalar(select(Chapter).where(Chapter.book_id == book_id))
+            assert chapter is not None and chapter.draft_json is not None
+            assert chapter.draft_json["ending_hook"] == ""
+            assert str(chapter.draft_json["body"]).count(repeated) == 1
+            assert chapter.content_md is not None and chapter.content_md.count(repeated) == 1
+            assert chapter.word_count_pass is True
 
 
 def test_worker_fails_when_required_model_route_missing(tmp_path: Path) -> None:

@@ -501,13 +501,16 @@ class JobWorker:
 
     def _log_event(
         self,
-        job_id: int,
+        job_id: int | None,
         step: str,
         message: str,
         *,
         level: str = "info",
         chapter_number: int | None = None,
     ) -> None:
+        if job_id is None:
+            logger.warning("第%s章 %s", chapter_number or "?", message)
+            return
         try:
             with self.session_factory() as db:
                 job = db.get(Job, job_id)
@@ -1213,23 +1216,36 @@ class JobWorker:
             chapter_number=number,
         )
 
-    async def _repair_duplicate_prose(self, job_id: int, number: int) -> bool:
-        """One-time repair for chapters completed by versions without prose deduplication."""
+    async def _repair_duplicate_prose(
+        self,
+        job_id: int | None,
+        number: int,
+        *,
+        book_id: int | None = None,
+        publication_id: int | None = None,
+    ) -> bool:
+        """Repair completed legacy chapters before either automatic or manual publishing."""
 
         with self.session_factory() as db:
-            job = db.get(Job, job_id)
-            if job is None or job.status != "running":
-                return False
-            book = db.get(Book, job.book_id)
-            chapter = self._get_chapter(db, job.book_id, number)
+            if job_id is not None:
+                job = db.get(Job, job_id)
+                if job is None or job.status != "running":
+                    return False
+                book_id = job.book_id
+            elif book_id is None:
+                raise ValueError("Legacy repair requires a job or book id")
+            book = db.get(Book, book_id)
+            chapter = self._get_chapter(db, book_id, number)
             if book is None or chapter is None or chapter.status != "completed":
                 return False
-            if chapter.publication is not None and chapter.publication.status in (
-                "published",
-                "publishing",
-                "needs_attention",
-            ):
-                return False
+            pub = chapter.publication
+            if pub is not None:
+                if pub.status in ("published", "needs_attention"):
+                    return False
+                if pub.status == "publishing" and (
+                    job_id is not None or publication_id != pub.id
+                ):
+                    return False
             current_markdown = chapter.content_md or ""
             duplicates = find_duplicate_paragraphs(
                 chapter_markdown_to_plain_text(current_markdown)
@@ -1295,10 +1311,21 @@ class JobWorker:
             )
         with self.session_factory() as db:
             begin_write(db)
-            job = db.get(Job, job_id)
+            job = db.get(Job, job_id) if job_id is not None else None
             book = db.get(Book, book_snapshot.id)
             chapter = self._get_chapter(db, book_snapshot.id, number)
-            if job is None or job.status != "running" or book is None or chapter is None:
+            if (
+                (job_id is not None and (job is None or job.status != "running"))
+                or book is None
+                or chapter is None
+                or chapter.status != "completed"
+            ):
+                return False
+            if job_id is None and (
+                chapter.publication is None
+                or chapter.publication.id != publication_id
+                or chapter.publication.status != "publishing"
+            ):
                 return False
             if (
                 not book.plan_approved
@@ -1316,18 +1343,22 @@ class JobWorker:
             chapter.word_count = wc.word_count
             chapter.word_count_pass = True
             chapter.last_error = None
-            db.add(
-                JobEvent(
-                    job_id=job_id,
-                    chapter_number=number,
-                    level="warning",
-                    step="validation",
-                    message=(
-                        f"第{number}章发布前发现并移除 {len(removed)} 个重复长段落的后续副本，"
-                        f"保留首次出现；去重后有效字数 {wc.word_count} 字，达到最低要求 {min_words} 字。"
-                    ),
-                )
+            message = (
+                f"第{number}章发布前发现并移除 {len(removed)} 个重复长段落的后续副本，"
+                f"保留首次出现；去重后有效字数 {wc.word_count} 字，达到最低要求 {min_words} 字。"
             )
+            if job_id is not None:
+                db.add(
+                    JobEvent(
+                        job_id=job_id,
+                        chapter_number=number,
+                        level="warning",
+                        step="validation",
+                        message=message,
+                    )
+                )
+            else:
+                logger.warning(message)
             db.commit()
         return True
 
@@ -2760,6 +2791,33 @@ class JobWorker:
         volume_id = ""
         volume_name = ""
         try:
+            if job_id is None:
+                # Manual retries of old failures must leave the repaired chapter on
+                # disk too, not just publish a cleaned transient snapshot.
+                await self._repair_duplicate_prose(
+                    None,
+                    number,
+                    book_id=snap["book_id"],
+                    publication_id=pub_id,
+                )
+                with self.session_factory() as db:
+                    pub = db.get(Publication, pub_id)
+                    if pub is None or pub.status != "publishing":
+                        return
+                    book = db.get(Book, pub.book_id)
+                    chapter = db.get(Chapter, pub.chapter_id)
+                    if book is None or chapter is None:
+                        raise ServiceError(
+                            "PUBLICATION_SOURCE_MISSING",
+                            "发布记录缺少作品或章节，未提交番茄。",
+                        )
+                    fresh = build_publication(book, chapter, job_id=None)
+                    pub.title = fresh.title
+                    pub.content_text = fresh.content_text
+                    pub.content_html = fresh.content_html
+                    db.commit()
+                    snap["title"] = pub.title
+                    snap["content_html"] = pub.content_html
             with self.session_factory() as db:
                 credentials = self.fanqie_account.load(db)
                 try:
